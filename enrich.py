@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from library import LibraryNotFoundError, LibraryStore
+from title_parser import build_hypotheses
 from metadata import (
     normalize_upload_date,
     read_json_safe,
@@ -640,6 +641,257 @@ class MetadataEnricher:
             "matched": bool((song.get("library") or {}).get("matched")),
         }
 
+    def _score_hyp_candidate(
+        self,
+        hyp: dict[str, Any],
+        cand_title: str | None,
+        cand_artists: list[str] | None,
+        cand_dur: Any,
+        expected_duration: float | None,
+        strict_title: bool = False,
+    ) -> tuple[float, dict[str, float]]:
+        if strict_title and hyp.get("fallback"):
+            # Broad retrieval is fine, but fallback verification needs an exact-ish title match
+            # (not just "candidate contains our short query somewhere in a longer title").
+            na, nb = _normalize_text(hyp.get("title")), _normalize_text(cand_title)
+            import difflib as _dl
+            title_s = _dl.SequenceMatcher(None, na, nb).ratio() if na and nb else 0.0
+            title_s = max(title_s, 0.0)
+        else:
+            title_s = max(
+                text_similarity(hyp.get("title"), cand_title),
+                text_similarity(clean_query_title(hyp.get("title")), cand_title),
+            )
+        cand_list = [a for a in (cand_artists or []) if a]
+        if not hyp.get("artist"):
+            artist_s = 0.8
+        elif not cand_list:
+            artist_s = 0.2
+        else:
+            joined = ", ".join(cand_list)
+            artist_s = max(
+                [text_similarity(hyp["artist"], joined)]
+                + [text_similarity(hyp["artist"], a) for a in cand_list]
+            )
+        dur_s = duration_similarity(cand_dur, expected_duration)
+        if hyp.get("fallback") and not hyp.get("artist"):
+            total = 0.75 * title_s + 0.25 * dur_s
+        else:
+            total = 0.55 * title_s + 0.30 * artist_s + 0.15 * dur_s
+        parts = {"title": round(title_s, 3), "artist": round(artist_s, 3), "duration": round(dur_s, 3)}
+        return round(total, 4), parts
+
+    @staticmethod
+    def _step_threshold(hyp: dict[str, Any], apply_mode: bool, score_min: float) -> float:
+        if not apply_mode:
+            return score_min
+        if hyp.get("fallback"):
+            return max(score_min, 0.85)
+        return max(score_min, 0.78)
+
+    def _step_duration_ok(self, hyp: dict[str, Any], cand_dur: Any, expected_duration: float | None, apply_mode: bool) -> bool:
+        if not apply_mode or not hyp.get("fallback"):
+            return True
+        if cand_dur is None or expected_duration is None:
+            return False  # fallback without duration check is too risky for unreviewed writes
+        return duration_similarity(cand_dur, expected_duration) >= 0.35
+
+    def _smart_deezer_lookup(
+        self,
+        hypotheses: list[dict[str, Any]],
+        expected_duration: float | None,
+        apply_mode: bool,
+        score_min: float,
+        song: dict[str, Any],
+        cancel_event: threading.Event | None,
+        on_step: Callable[[str], None] | None,
+    ) -> tuple[dict[str, Any], float, dict[str, float], str, list[str]] | None:
+        """Run hypothesis query ladder on Deezer; only fetch track details for the winning step."""
+        non_fb = [h for h in hypotheses if not h.get("fallback")]
+        fb = [h for h in hypotheses if h.get("fallback")]
+
+        queries_tried: list[str] = []
+
+        def run_pass(hyps: list[dict[str, Any]]) -> tuple[float, dict[str, float], dict[str, Any], list[tuple[float, dict[str, float], dict[str, Any]]], str] | None:
+            best_accepted = None  # (score, parts, best_item, hyp, scored_items)
+            for idx, hyp in enumerate(hyps):
+                if cancel_event is not None and cancel_event.is_set():
+                    raise _EnrichCancelled()
+                if on_step:
+                    label = "Searching Deezer" if not hyp.get("fallback") else "Trying broader Deezer search"
+                    on_step(f"{label} ({hyp['title']})…")
+
+                t_clean = (hyp["title"] or "").replace('"', " ").strip()
+                a_clean = (hyp["artist"] or "").replace('"', " ").strip()
+                if not t_clean:
+                    continue
+
+                items: list[dict[str, Any]] = []
+                if hyp.get("fallback") or hyp.get("kind") in ("swapped", "prefix"):
+                    q = f"{a_clean} {t_clean}".strip() if a_clean else t_clean
+                    queries_tried.append(q)
+                    url = f"{DEEZER_BASE}/search?" + urllib.parse.urlencode({"q": q, "limit": 15})
+                    data = self._fetch_json(url, "deezer", cancel_event, max_retries=1)
+                    items = (data or {}).get("data") or []
+                else:
+                    q_adv = f'artist:"{a_clean}" track:"{t_clean}"' if a_clean else t_clean
+                    queries_tried.append(q_adv)
+                    url = f"{DEEZER_BASE}/search?" + urllib.parse.urlencode({"q": q_adv, "limit": 15})
+                    data = self._fetch_json(url, "deezer", cancel_event, max_retries=2)
+                    items = (data or {}).get("data") or []
+                    if not items and a_clean:
+                        q_plain = f"{a_clean} {t_clean}"
+                        queries_tried.append(q_plain)
+                        url2 = f"{DEEZER_BASE}/search?" + urllib.parse.urlencode({"q": q_plain, "limit": 15})
+                        data2 = self._fetch_json(url2, "deezer", cancel_event, max_retries=1)
+                        items = (data2 or {}).get("data") or []
+
+                scored: list[tuple[float, dict[str, float], dict[str, Any]]] = []
+                for it in items:
+                    if not isinstance(it, dict) or not it.get("id"):
+                        continue
+                    dz_artist = (it.get("artist") or {}).get("name")
+                    dur = it.get("duration")
+                    if not self._step_duration_ok(hyp, dur, expected_duration, apply_mode):
+                        continue
+                    sc, parts = self._score_hyp_candidate(hyp, it.get("title"), [dz_artist] if dz_artist else [], dur, expected_duration, strict_title=apply_mode)
+                    scored.append((sc, parts, it))
+                scored.sort(key=lambda x: -x[0])
+
+                if scored:
+                    top_sc = scored[0][0]
+                    req = self._step_threshold(hyp, apply_mode, score_min)
+                    if top_sc >= req and (best_accepted is None or top_sc > best_accepted[0]):
+                        best_accepted = (top_sc, scored[0][1], hyp, scored)
+
+                # Early exit once a confident non-fallback match is found.
+                if best_accepted is not None and best_accepted[0] >= 0.85:
+                    break
+
+            if best_accepted is None:
+                return None
+            return (best_accepted[0], best_accepted[1], best_accepted[2], best_accepted[2]["kind"], [(s, p, it) for (s, p, it) in best_accepted[3]])
+
+        accepted = run_pass(non_fb)
+        if accepted is None:
+            accepted = run_pass(fb)
+        if accepted is None:
+            return None
+
+        best_sc, best_parts, best_hyp, kind, step_scored = accepted
+
+        # Fetch track details for top finalists of the winning step (max 3) and prefer studio albums.
+        near_top = [e for e in step_scored if e[0] >= max(score_min, best_sc - 0.06)][:3]
+        finalists = []
+        for sc, parts, it in near_top:
+            full = it
+            try:
+                detail = self._fetch_json(f"{DEEZER_BASE}/track/{it['id']}", "deezer", cancel_event, max_retries=1)
+                if isinstance(detail, dict) and detail.get("id"):
+                    full = {**it, **detail}
+            except _EnrichCancelled:
+                raise
+            except Exception:
+                full = it
+            finalists.append((full.get("release_date") or "9999-12-31", sc, parts, full))
+
+        def finalist_rank(entry):
+            date_str, sc, parts, full = entry
+            album_title = ((full.get("album") or {}).get("title")) or ""
+            return (self._compilation_penalty(album_title), date_str, -sc)
+
+        finalists.sort(key=finalist_rank)
+        _d, fin_sc, fin_parts, chosen_full = finalists[0]
+        # Re-score with detail duration for accurate final confidence.
+        a_obj = chosen_full.get("artist") or {}
+        contribs = [str(c["name"]) for c in (chosen_full.get("contributors") or []) if isinstance(c, dict) and c.get("name")]
+        cand_artists = contribs or ([a_obj.get("name")] if a_obj.get("name") else [])
+        fin_sc, fin_parts = self._score_hyp_candidate(best_hyp, chosen_full.get("title"), cand_artists, chosen_full.get("duration"), expected_duration, strict_title=apply_mode)
+
+        return self._normalize_deezer(chosen_full), fin_sc, fin_parts, kind, queries_tried
+
+    def _smart_mb_text_lookup(
+        self,
+        hypotheses: list[dict[str, Any]],
+        song: dict[str, Any],
+        expected_duration: float | None,
+        apply_mode: bool,
+        score_min: float,
+        cancel_event: threading.Event | None,
+        on_step: Callable[[str], None] | None,
+        warnings: list[str],
+        queries_tried: list[str],
+    ) -> tuple[dict[str, Any], float, dict[str, float], str] | None:
+        non_fb = [h for h in hypotheses if not h.get("fallback")]
+        fb = [h for h in hypotheses if h.get("fallback")]
+        steps = [(h, False) for h in non_fb] + [(h, True) for h in fb]
+
+        best_mb: tuple[float, dict[str, float], dict[str, Any], dict[str, Any], str, list[str], list[str], str] | None = None
+
+        for idx, (hyp, _) in enumerate(steps):
+            if cancel_event is not None and cancel_event.is_set():
+                raise _EnrichCancelled()
+
+            t_clean = (hyp["title"] or "").strip()
+            a_clean = (hyp["artist"] or "").strip()
+            if not t_clean:
+                continue
+
+            use_phrase = (idx == 0 and not hyp.get("fallback") and hyp.get("kind") not in ("swapped",))
+            if hyp.get("fallback") and not a_clean:
+                q = f"recording:({_lucene_escape(t_clean)})"
+            elif use_phrase:
+                q = f'recording:"{_lucene_escape(t_clean)}"' + (f' AND artist:"{_lucene_escape(a_clean)}"' if a_clean else "")
+            else:
+                q = f"recording:({_lucene_escape(t_clean)})" + (f" AND artist:({_lucene_escape(a_clean)})" if a_clean else "")
+
+            queries_tried.append(q)
+            if on_step:
+                on_step(f"Searching MusicBrainz ({t_clean})…")
+
+            limit = 8 if hyp.get("fallback") else 5
+            try:
+                data = self._mb_get("recording/", {"query": q, "limit": limit}, cancel_event, max_retries=1)
+            except _EnrichCancelled:
+                raise
+            except Exception as exc:
+                # Circuit breaker: MusicBrainz is overloaded/down -> stop text search and keep Deezer results.
+                warnings.append(f"MusicBrainz text search stopped early (service unavailable): {exc}")
+                break
+
+            recs = (data or {}).get("recordings") or []
+            req = self._step_threshold(hyp, apply_mode, score_min)
+
+            for rec in recs:
+                if not isinstance(rec, dict) or not rec.get("id"):
+                    continue
+                disp, artists, mbids = _artist_credit_parts(rec.get("artist-credit"))
+                length_ms = rec.get("length")
+                dur_sec = (length_ms / 1000.0) if isinstance(length_ms, (int, float)) and length_ms > 0 else None
+                if not self._step_duration_ok(hyp, dur_sec, expected_duration, apply_mode):
+                    continue
+                sc, parts = self._score_hyp_candidate(hyp, rec.get("title"), artists or ([disp] if disp else []), dur_sec, expected_duration, strict_title=apply_mode)
+                mb_rel = rec.get("score")
+                if isinstance(mb_rel, (int, float)):
+                    sc = min(1.0, round(sc * 0.95 + (mb_rel / 100.0) * 0.05, 4))
+                if sc >= req and (best_mb is None or sc > best_mb[0]):
+                    best_mb = (sc, parts, rec, disp, artists, mbids, hyp["kind"], hyp)
+
+            if best_mb is not None and best_mb[0] >= 0.85:
+                break
+            # If a non-fallback hypothesis already gave an acceptable match, don't burn queries on fallbacks.
+            if best_mb is not None and idx < len(non_fb):
+                break
+
+        if best_mb is None:
+            return None
+
+        sc, parts, rec, disp, artists, mbids, kind, _h = best_mb
+        info = self._fetch_mb_details(
+            rec["id"], parts, disp, artists, mbids, rec.get("first-release-date"), song, cancel_event
+        )
+        return info, sc, parts, kind
+
     def lookup_song(
         self,
         song: dict[str, Any],
@@ -649,13 +901,22 @@ class MetadataEnricher:
         min_score: float | None = None,
         on_step: Callable[[str], None] | None = None,
         cancel_event: threading.Event | None = None,
+        apply: bool = True,
     ) -> dict[str, Any]:
-        """Pure lookup (NO writes to library store). Returns patch, cover URLs, scores, provenance."""
+        """Smart multi-hypothesis lookup (pure — no writes to library store).
+
+        Works identically for bulk review proposals (apply=False), unreviewed bulk auto-apply
+        (apply=True, stricter fallback thresholds), and single-song Auto-suggest.
+        """
         src = sources or list(SUPPORTED_ENRICH_SOURCES)
         score_min = self.default_min_score if min_score is None else min_score
+        apply_mode = bool(apply)
 
-        title = str(song.get("title") or Path(song.get("audio", {}).get("filename", "")).stem)
-        artist = song.get("artist") or None
+        hypotheses = build_hypotheses(song)
+        fallback_title = str(song.get("title") or (song.get("audio", {}) or {}).get("filename", "Unknown"))
+        title = (hypotheses[0]["title"] if hypotheses else fallback_title)
+        artist = (hypotheses[0]["artist"] if hypotheses else song.get("artist"))
+
         expected_duration = song.get("audio", {}).get("duration") or (song.get("source") or {}).get("duration")
         try:
             expected_duration = float(expected_duration) if expected_duration is not None else None
@@ -663,48 +924,68 @@ class MetadataEnricher:
             expected_duration = None
 
         warnings: list[str] = []
+        queries_tried: list[str] = []
         dz_info: dict[str, Any] | None = None
         dz_score: float | None = None
         dz_parts: dict[str, float] | None = None
+        dz_kind: str | None = None
         mb_info: dict[str, Any] | None = None
         mb_score: float | None = None
         mb_parts: dict[str, float] | None = None
+        mb_kind: str | None = None
 
         if "deezer" in src:
-            if on_step:
-                on_step("Searching Deezer…")
             try:
-                dz_found = self._lookup_deezer(title, artist, expected_duration, score_min, song, cancel_event)
+                dz_found = self._smart_deezer_lookup(
+                    hypotheses, expected_duration, apply_mode, score_min, song, cancel_event, on_step
+                )
                 if dz_found:
-                    dz_info, dz_score, dz_parts = dz_found
+                    dz_info, dz_score, dz_parts, dz_kind, dz_qs = dz_found
+                    queries_tried.extend(dz_qs[-4:])
             except _EnrichCancelled:
                 raise
             except Exception as exc:
                 warnings.append(f"Deezer lookup failed: {exc}")
 
-        isrc = (dz_info.get("isrc") if dz_info else None) or song.get("isrc")
-
         if "musicbrainz" in src:
-            try:
-                if isrc:
+            isrc = (dz_info.get("isrc") if dz_info else None) or song.get("isrc")
+            mb_failed_service = False
+            if isrc:
+                try:
                     if on_step:
                         on_step(f"Looking up ISRC {isrc} on MusicBrainz…")
+                    isrc_req = max(score_min, 0.78) if apply_mode else score_min
+                    best_h = next((h for h in hypotheses if not h.get("fallback")), hypotheses[0] if hypotheses else {"title": title, "artist": artist})
                     mb_isrc_found = self._lookup_mb_by_isrc(
-                        str(isrc), title, artist, expected_duration, score_min, song, cancel_event
+                        str(isrc),
+                        best_h.get("title") or title,
+                        best_h.get("artist") or artist,
+                        expected_duration,
+                        isrc_req,
+                        song,
+                        cancel_event,
                     )
                     if mb_isrc_found:
                         mb_info, mb_score, mb_parts = mb_isrc_found
+                        mb_kind = "isrc"
+                except _EnrichCancelled:
+                    raise
+                except Exception as exc:
+                    # Circuit breaker: MusicBrainz failed ISRC retries -> don't hammer text search too.
+                    mb_failed_service = True
+                    warnings.append(f"MusicBrainz ISRC lookup failed (skipping further MusicBrainz queries): {exc}")
 
-                if mb_info is None:
-                    if on_step:
-                        on_step("Searching MusicBrainz by title & artist…")
-                    mb_found = self._search_musicbrainz(title, artist, expected_duration, score_min, song, cancel_event)
+            if mb_info is None and not mb_failed_service:
+                try:
+                    mb_found = self._smart_mb_text_lookup(
+                        hypotheses, song, expected_duration, apply_mode, score_min, cancel_event, on_step, warnings, queries_tried
+                    )
                     if mb_found:
-                        mb_info, mb_score, mb_parts = mb_found
-            except _EnrichCancelled:
-                raise
-            except Exception as exc:
-                warnings.append(f"MusicBrainz lookup failed: {exc}")
+                        mb_info, mb_score, mb_parts, mb_kind = mb_found
+                except _EnrichCancelled:
+                    raise
+                except Exception as exc:
+                    warnings.append(f"MusicBrainz lookup failed: {exc}")
 
         sources_used: list[str] = []
         if dz_info is not None:
@@ -714,7 +995,9 @@ class MetadataEnricher:
 
         snapshot = self._snapshot_song(song)
         if not sources_used:
-            provenance = {"status": "no_match", "sources": [], "checked_at": utc_now_iso()}
+            provenance = {"status": "no_match", "sources": [], "checked_at": utc_now_iso(), "apply": apply_mode}
+            if queries_tried:
+                provenance["queries_tried"] = queries_tried[-6:]
             if warnings:
                 provenance["warnings"] = warnings
             return {
@@ -732,7 +1015,6 @@ class MetadataEnricher:
         best_score = max([s for s in (dz_score, mb_score) if s is not None] or [0.0])
         patch, dz_cover_url = self._build_patch(song, dz_info, mb_info, overwrite)
 
-        # Build ordered cover image URL list (Deezer CDN first, then Cover Art Archive).
         current_art_embedded = bool((song.get("artwork") or {}).get("embedded"))
         cover_urls: list[str] = []
         if fetch_artwork and (overwrite or not current_art_embedded):
@@ -742,13 +1024,19 @@ class MetadataEnricher:
             if caa_mbid:
                 cover_urls.append(f"https://coverartarchive.org/release/{caa_mbid}/front-500")
 
+        strategy = mb_kind if (mb_info and mb_kind == "isrc") else (dz_kind or mb_kind or "combined")
+
         provenance = {
             "status": "matched",
             "sources": sources_used,
             "score": round(best_score, 3),
             "overwrite": bool(overwrite),
+            "strategy": strategy,
+            "apply": apply_mode,
             "enriched_at": utc_now_iso(),
         }
+        if queries_tried:
+            provenance["queries_tried"] = queries_tried[-6:]
         if dz_score is not None:
             provenance["deezer_score"] = round(dz_score, 3)
             provenance["deezer_match_parts"] = dz_parts
@@ -817,6 +1105,7 @@ class MetadataEnricher:
             min_score=min_score,
             on_step=on_step,
             cancel_event=cancel_event,
+            apply=apply,
         )
         if not apply:
             return res
@@ -896,6 +1185,7 @@ class MetadataEnricher:
             min_score=min_score,
             on_step=on_step,
             cancel_event=cancel_event,
+            apply=False,
         )
         if res["status"] != "matched":
             return {

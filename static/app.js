@@ -1539,7 +1539,8 @@ function renderReviewModal(force = false) {
               <span class="compare-label">Suggested match</span>
               ${scorePct != null ? `<span class="${scoreClass}">${scorePct}% match</span>` : ""}
             </div>
-            <div style="margin-bottom:10px;">${sourceBadges(p.sources)}</div>
+            <div style="margin-bottom:10px;">${sourceBadges(p.sources)}${p.provenance && p.provenance.strategy ? `<span class="muted-inline" style="font-size:0.75rem;margin-left:6px;">(${esc(p.provenance.strategy)})</span>` : ""}</div>
+            ${p.provenance && p.provenance.queries_tried && p.provenance.queries_tried.length ? `<details class="job-notes" style="margin-bottom:8px;"><summary>Queries tried</summary><ul>${p.provenance.queries_tried.map((q) => `<li style="word-break:break-all;">${esc(q)}</li>`).join("")}</ul></details>` : ""}
             ${coverUrl ? `<img class="cover-preview" src="${esc(coverUrl)}" alt="Suggested cover" onerror="this.remove()">` : ""}
             ${sugRows}
             ${prevAudio ? `<div class="muted-inline" style="margin-top:10px;">Preview suggested audio (30s):</div><audio class="preview-audio" controls preload="none" src="${esc(prevAudio)}"></audio>` : ""}

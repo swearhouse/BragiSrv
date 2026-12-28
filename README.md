@@ -205,6 +205,20 @@ BragiSrv can look up clean song metadata online from **MusicBrainz** and **Deeze
 - **Provenance:** each enriched song records details in `extra.enrichment` (`status`, `sources`, `score`, per-source scores, `enriched_at`, and any `warnings`).
 - **Resilient to API outages:** MusicBrainz's public server often returns `503 busy`. BragiSrv rate-limits itself to ~1 request/sec and retries with backoff — and if MusicBrainz is unreachable it still saves the Deezer results and records a warning (never loses a song's enrichment because one source was down). Unmatched songs are left untouched in their tags.
 
+### Smart search for messy YouTube titles / filenames
+
+Automatic enrichment (`Enrich library` in both review and `"apply": true` modes, plus single-song **Auto-suggest**) uses a shared multi-hypothesis retrieval pipeline in `title_parser.py` + `enrich.py`:
+
+- **Multi-hypothesis parsing:** re-parses from original YouTube `source.title` and `source.channel` (and sidecar/ID3 tags for scanned MP3s) into ordered candidate `(artist, title)` interpretations rather than trusting one guess:
+  - Strips uploader/channel names glued onto titles (`Machete JoeANewman` -> `Machete`), comparing alphanumeric forms (`Joe A Newman` == `JoeANewman`).
+  - Strips non-musical tags like `(Official Music Video)` / `[4K]` **anywhere** in the string, not only at the end, plus trailing record-label/copyright suffixes (`Gotee Records`, `℗ ...`).
+  - Handles `"Title ... by Artist"` (`by Moon Hooch`), `feat (Name)` / `(feat. Name)` / `ft` syntax, and **reversed `"Title - Artist"` order** (`ft` cue on right side prioritizes swapped hypothesis).
+- **Query ladder with early exit:** tries hypotheses in priority order and **stops early** as soon as a strong match is found (clean songs stay fast). Falls back to broader unquoted queries and core-prefix / title-only fallback queries only for songs that didn't match cleanly. Deduplicated MusicBrainz ISRC check runs once per song.
+- **Two strictness modes:**
+  - **Review mode (`apply: false`, default):** broader suggestions are proposed with their score shown for you to Accept/Decline.
+  - **Unreviewed auto-apply (`apply: true`):** non-fallback matches need `score >= 0.78` and fallback guesses require strict title match (`score >= 0.85`) plus duration agreement — preventing weak title-only guesses from silently tagging the wrong song.
+- **MusicBrainz circuit breaker:** if MusicBrainz fails/503s ISRC retries or a text-search step, BragiSrv stops further MusicBrainz queries for that song instead of stalling for minutes and saves the Deezer results (with warnings noted in `extra.enrichment`). Provenance records `strategy` and `queries_tried` (viewable in the review card and metadata pop-up under `extra.enrichment`).
+
 ### How to use — review, accept/decline & manual match
 
 By default, pressing **Enrich** runs in **review mode**: BragiSrv finds the best match and shows it to you **without changing any tags yet**. You decide for each proposal:

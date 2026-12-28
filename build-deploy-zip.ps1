@@ -18,6 +18,7 @@ try {
         "tags_io.py",
         "library.py",
         "enrich.py",
+        "title_parser.py",
         "requirements.txt",
         "Dockerfile",
         "docker-compose.yml",
