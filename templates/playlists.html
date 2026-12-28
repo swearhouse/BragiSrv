@@ -1,0 +1,161 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Playlists — BragiSrv</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23f2b84b'/%3E%3Cpath d='M21 8v11.5a3.5 3.5 0 1 1-2-3.16V11l-7 1.8v8.7a3.5 3.5 0 1 1-2-3.16V10l11-2z' fill='%2314161d'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}?v={{ asset_version }}">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-logo" aria-hidden="true">
+        <svg viewBox="0 0 32 32" width="28" height="28">
+          <path d="M21 8v11.5a3.5 3.5 0 1 1-2-3.16V11l-7 1.8v8.7a3.5 3.5 0 1 1-2-3.16V10l11-2z" fill="currentColor"/>
+        </svg>
+      </div>
+      <div>
+        <h1>BragiSrv</h1>
+        <p>Playlist Manager</p>
+      </div>
+    </div>
+    <nav class="app-nav" aria-label="Main navigation">
+      <a href="/" class="nav-link">Library &amp; Download</a>
+      <a href="/playlists" class="nav-link active">Playlists</a>
+    </nav>
+    <div class="status-pills">
+      <span id="pl-dir-pill" class="pill" title="Music share directory">Loading…</span>
+      <span id="pl-total-pill" class="pill ok">0 tracks</span>
+    </div>
+  </header>
+
+  <main class="playlists-layout">
+    <!-- LEFT: Playlist list + Create -->
+    <section class="card pl-sidebar">
+      <div class="card-header">
+        <div class="header-title">
+          <h2>Playlists</h2>
+          <span id="pl-list-count" class="count-badge">0</span>
+        </div>
+      </div>
+
+      <form id="create-pl-form" class="pl-create-form" novalidate>
+        <input type="text" id="new-pl-name" placeholder="New playlist name…" autocomplete="off">
+        <input type="text" id="new-pl-desc" placeholder="Description (optional)" autocomplete="off">
+        <button type="submit" id="create-pl-btn" class="btn btn-primary btn-sm" style="width:100%;">+ Create playlist</button>
+        <div id="create-pl-error" class="form-error" style="margin-top:8px;margin-bottom:0;" hidden></div>
+      </form>
+
+      <input type="search" id="pl-list-filter" placeholder="Search playlists…" autocomplete="off">
+
+      <div id="pl-list" class="pl-list"></div>
+    </section>
+
+    <!-- MIDDLE: Active playlist detail -->
+    <section class="card pl-detail">
+      <div id="pl-detail-empty" class="empty" style="padding:40px 20px;">
+        Select a playlist on the left, or create a new one above.
+      </div>
+
+      <div id="pl-detail-content" hidden>
+        <div class="pl-detail-head">
+          <div style="min-width:0;flex:1;">
+            <h2 id="pd-name" style="margin-bottom:4px;"></h2>
+            <p id="pd-meta" class="muted" style="margin:0;"></p>
+            <p id="pd-desc" class="muted" style="margin:6px 0 0;"></p>
+          </div>
+          <div class="pl-head-actions">
+            <button type="button" id="pd-play-btn" class="btn btn-primary btn-sm" title="Play playlist from start">&#9654; Play all</button>
+            <button type="button" id="pd-edit-btn" class="btn btn-outline-accent btn-sm">Edit</button>
+            <button type="button" id="pd-delete-btn" class="btn btn-decline btn-sm">Delete</button>
+          </div>
+        </div>
+
+        <!-- Inline edit panel -->
+        <div id="pd-edit-panel" class="pl-inline-panel" hidden>
+          <div class="field"><label for="pd-edit-name">Name</label><input type="text" id="pd-edit-name" autocomplete="off"></div>
+          <div class="field"><label for="pd-edit-desc">Description</label><input type="text" id="pd-edit-desc" autocomplete="off"></div>
+          <div class="field"><label for="pd-edit-tags">Tags (comma-separated)</label><input type="text" id="pd-edit-tags" placeholder="workout, rock" autocomplete="off"></div>
+          <div id="pd-edit-error" class="form-error" hidden></div>
+          <div style="display:flex;gap:8px;margin-top:10px;">
+            <button type="button" id="pd-save-btn" class="btn btn-primary btn-sm">Save changes</button>
+            <button type="button" id="pd-cancel-edit-btn" class="btn btn-ghost btn-sm">Cancel</button>
+          </div>
+        </div>
+
+        <!-- Inline delete confirmation panel -->
+        <div id="pd-delete-panel" class="pl-inline-panel pl-delete-panel" hidden>
+          <strong style="color:#fca5a5;">Delete playlist "<span id="pd-delete-name"></span>"?</strong>
+          <p class="muted-inline" style="margin:6px 0 10px;">Only the playlist is deleted. MP3 files and their metadata on the music share are <strong>never deleted</strong>.</p>
+          <div style="display:flex;gap:8px;">
+            <button type="button" id="pd-confirm-delete-btn" class="btn btn-danger-solid btn-sm">Delete playlist</button>
+            <button type="button" id="pd-cancel-delete-btn" class="btn btn-ghost btn-sm">Cancel</button>
+          </div>
+        </div>
+
+        <!-- Tracklist bulk toolbar -->
+        <div class="pd-toolbar">
+          <input type="search" id="pd-track-filter" placeholder="Filter tracks in this playlist…" autocomplete="off">
+          <div class="pd-bulk-bar">
+            <label class="check"><input type="checkbox" id="pd-select-all"> <span>Select visible</span></label>
+            <span id="pd-selected-count" class="muted-inline">0 selected</span>
+            <button type="button" id="pd-remove-selected-btn" class="btn btn-decline btn-sm" disabled>Remove selected</button>
+            <button type="button" id="pd-remove-visible-btn" class="btn btn-ghost btn-sm">Remove all visible</button>
+          </div>
+        </div>
+
+        <div id="pd-tracks" class="pd-tracks"></div>
+      </div>
+    </section>
+
+    <!-- RIGHT: Add songs picker -->
+    <section class="card pl-picker">
+      <div class="card-header">
+        <div style="min-width:0;">
+          <h2 style="margin-bottom:2px;">Add songs</h2>
+          <p id="picker-target-label" class="muted" style="margin:0;">Select a playlist first</p>
+        </div>
+      </div>
+
+      <div class="picker-filters">
+        <input type="search" id="pick-filter" placeholder="Search songs to add (title, artist)…" autocomplete="off">
+        <select id="pick-status" title="Filter which songs to show">
+          <option value="not-in">Not in this playlist</option>
+          <option value="all">All songs</option>
+          <option value="unmatched">Not matched yet</option>
+          <option value="matched">Matched</option>
+        </select>
+      </div>
+
+      <div class="pd-bulk-bar" style="margin-bottom:10px;">
+        <label class="check"><input type="checkbox" id="pick-select-all"> <span>Select visible</span></label>
+        <span id="pick-selected-count" class="muted-inline">0 selected</span>
+      </div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px;">
+        <button type="button" id="pick-add-selected-btn" class="btn btn-primary btn-sm" disabled>Add selected</button>
+        <button type="button" id="pick-add-visible-btn" class="btn btn-outline-accent btn-sm" disabled>Add all visible</button>
+      </div>
+
+      <div id="pick-results" class="pick-results"></div>
+      <div id="pick-more" class="library-more" hidden></div>
+    </section>
+  </main>
+
+  <!-- Bottom audio player for playlist playback -->
+  <div id="pl-player-bar" class="player-bar" hidden>
+    <div class="player-info">
+      <div id="pl-player-title" class="player-title"></div>
+      <div id="pl-player-sub" class="player-sub">Now playing</div>
+    </div>
+    <audio id="pl-audio" controls preload="none" style="flex:2;max-width:700px;"></audio>
+    <div style="display:flex;gap:6px;align-items:center;">
+      <button type="button" id="pl-prev-btn" class="btn btn-ghost btn-sm" title="Previous track">&#9198;</button>
+      <button type="button" id="pl-next-btn" class="btn btn-ghost btn-sm" title="Next track">&#9197;</button>
+      <button type="button" id="pl-close-player" class="btn btn-ghost btn-icon" title="Stop playback" aria-label="Stop playback">&#10005;</button>
+    </div>
+  </div>
+
+  <script src="{{ url_for('static', filename='playlists.js') }}?v={{ asset_version }}"></script>
+</body>
+</html>

@@ -255,6 +255,22 @@ Other details:
   - `MUSICBRAINZ_USER_AGENT` — override User-Agent sent to MusicBrainz/Cover Art Archive (MusicBrainz asks for `AppName/Version (contact info)`; set your contact email/URL for large runs).
   - `ENRICH_MIN_SCORE` — minimum match confidence threshold (`0.1`–`1.0`, default `0.65`).
 
+## Playlists page (`/playlists`)
+
+Open **`/playlists`** (or click **Playlists** in the top navigation bar on the Library page) to manage playlists visually. Playlists are stored as JSON documents in `.bragisrv/playlists/<playlist_id>.json` on the music share and exposed via `/api/v1/playlists`.
+
+- **Create / search / switch:** left sidebar has a quick create form (name + optional description), a playlist search box, and track counts & durations.
+- **Edit:** **Edit** button on an active playlist opens inline fields for **name**, **description**, and **tags** — saved via `PATCH /api/v1/playlists/<id>` to the playlist JSON on disk.
+- **Delete (playlist only):** **Delete** opens an inline confirmation that explicitly keeps all MP3 files and their metadata intact on the share — only the playlist JSON file is deleted.
+- **Bulk add songs:** right-hand **Add songs** panel has:
+  - Text search + status filter (`Not in this playlist` default, `All songs`, `Not matched yet`, `Matched`).
+  - Per-song checkboxes (selections stay selected while you change search terms!) + **Select visible** + **Add selected (N)**.
+  - **Add all visible (M)** one-click bulk add of all matching new songs (even beyond the 200 rows rendered on screen).
+  - Songs already in the playlist are shown dimmed with an `In playlist ✓` chip when viewing `All songs`.
+- **Bulk remove songs:** middle tracklist has per-track checkboxes + **Select visible** + **Remove selected**, **Remove all visible (N)** (with confirmation), or per-row `✕` — all done in one atomic tracklist update. **MP3 files are never deleted by playlist operations.**
+- **Many-to-many support:** the same song can belong to any number of playlists at different positions. Rows show **`Also in: <other playlists>`** badges so you can see shared memberships at a glance.
+- **Reorder & playback:** `↑` / `↓` buttons reorder tracks (saved via `PUT /api/v1/playlists/<id>/songs`), and **Play all** or per-track `▶` plays the playlist in the bottom audio player with previous/next buttons and auto-advance.
+
 ## Metadata, playlists & building an external player app
 
 BragiSrv stores rich metadata on the share itself (no SQLite-over-NFS locking issues) in versioned, open JSON documents:

@@ -83,7 +83,11 @@ def create_app(
         # HTML with an old cached app.js (or vice versa).
         try:
             static_dir = Path(app.static_folder or "static")
-            version = int(max((static_dir / name).stat().st_mtime for name in ("app.js", "style.css")))
+            version = int(max(
+                (static_dir / name).stat().st_mtime
+                for name in ("app.js", "playlists.js", "style.css")
+                if (static_dir / name).exists()
+            ))
         except OSError:
             version = 1
         return {"asset_version": version}
@@ -135,6 +139,10 @@ def create_app(
     @app.get("/")
     def index():
         return render_template("index.html")
+
+    @app.get("/playlists")
+    def playlists_page():
+        return render_template("playlists.html")
 
     @app.get("/healthz")
     def healthz():
