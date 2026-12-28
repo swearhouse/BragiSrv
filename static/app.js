@@ -16,7 +16,6 @@ const state = {
   activeDownloadJobs: 0,
   activeEnrichJobs: 0,
   activeEnrichSongIds: new Set(),
-  metadataModal: { open: false, song: null, tab: "overview", confirmingDelete: false, deleting: false },
   libraryStatusFilter: "all",
   pollInFlight: {},
   activeEnrichJobObj: null,
@@ -587,26 +586,7 @@ function bindEvents() {
   // Enrich entire library button
   on("enrich-btn", "click", () => submitEnrichment(null));
 
-  // Event delegation for per-song enrich and enrichment job cancel buttons
-  on("metadata-close", "click", closeMetadataModal);
-  on("metadata-copy", "click", copyMetadataJson);
-  let metaBackdropDown = false;
-  on("metadata-modal", "mousedown", (ev) => {
-    metaBackdropDown = ev.target === $("metadata-modal");
-  });
-  on("metadata-modal", "click", (ev) => {
-    const bothOutside = metaBackdropDown && ev.target === $("metadata-modal");
-    metaBackdropDown = false;
-    if (bothOutside) closeMetadataModal();
-  });
-  document.querySelectorAll("[data-meta-tab]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      if (state.metadataModal.deleting) return;
-      state.metadataModal.confirmingDelete = false;
-      state.metadataModal.tab = btn.dataset.metaTab;
-      renderMetadataModal();
-    });
-  });
+  // Metadata inspector modal events are handled by shared metadata-modal.js.
   document.addEventListener("keydown", (ev) => {
     if (ev.key === "Escape") {
       if (state.review.open) {
@@ -614,15 +594,7 @@ function bindEvents() {
         if (!state.review.busyAction) closeReviewModal();
         return;
       }
-      if (state.metadataModal.open) {
-        if (state.metadataModal.deleting) return;
-        if (state.metadataModal.confirmingDelete) {
-          state.metadataModal.confirmingDelete = false;
-          renderMetadataModal();
-        } else {
-          closeMetadataModal();
-        }
-      }
+      if (window.BragiMetadataModal && window.BragiMetadataModal.isOpen()) return;
       return;
     }
     // Keyboard shortcuts for reviewing proposals (A / Enter = accept, D = decline).
@@ -655,33 +627,6 @@ function bindEvents() {
     if (bothOutside && !state.review.busyAction) closeReviewModal();
   });
   on("review-accept-all", "click", acceptAllProposals);
-
-  on("metadata-match-btn", "click", () => {
-    if (state.metadataModal.song) {
-      const sid = state.metadataModal.song.id;
-      closeMetadataModal();
-      openManualSearch(sid, false);
-    }
-  });
-
-  on("metadata-ignore-btn", "click", toggleMetadataIgnore);
-
-  on("metadata-delete-btn", "click", () => {
-    if (!state.metadataModal.song || state.metadataModal.deleting) return;
-    state.metadataModal.confirmingDelete = true;
-    renderMetadataModal();
-  });
-
-  on("metadata-body", "click", (ev) => {
-    const btn = ev.target.closest("[data-delete-action]");
-    if (!btn || state.metadataModal.deleting) return;
-    if (btn.dataset.deleteAction === "cancel-delete") {
-      state.metadataModal.confirmingDelete = false;
-      renderMetadataModal();
-    } else if (btn.dataset.deleteAction === "confirm-delete") {
-      deleteCurrentSong();
-    }
-  });
 
   on("review-body", "click", (ev) => {
     const btn = ev.target.closest("[data-review-action]");
@@ -726,21 +671,6 @@ function bindEvents() {
   });
 
   document.addEventListener("click", async (ev) => {
-    const infoBtn = ev.target.closest("[data-info-path]");
-    if (infoBtn) {
-      openMetadataModal(infoBtn.dataset.infoPath);
-      return;
-    }
-    const rescanBtn = ev.target.closest("[data-rescan-for-modal]");
-    if (rescanBtn) {
-      rescanBtn.disabled = true;
-      rescanBtn.textContent = "Scanning…";
-      try {
-        await api("/api/v1/library/scan", { method: "POST", body: {} });
-      } catch (_err) {}
-      openMetadataModal(rescanBtn.dataset.rescanForModal);
-      return;
-    }
     const singleBtn = ev.target.closest("[data-enrich-song]");
     if (singleBtn) {
       // Open edit-first manual search directly — never start an auto-enrich search on open.
@@ -970,449 +900,25 @@ function renderEnrich(jobs) {
 
 // ------------------------------------------------- Metadata inspector modal
 
-const DEFAULT_COVER_SVG = `<svg viewBox="0 0 24 24" width="28" height="28"><path d="M9 18V5l12-2v13M9 9l12-2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><circle cx="6" cy="18" r="3" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="18" cy="16" r="3" fill="none" stroke="currentColor" stroke-width="1.8"/></svg>`;
+// Metadata inspector modal lives in static/metadata-modal.js (shared with /playlists).
+function openMetadataModal(relPath) {
+  if (window.BragiMetadataModal) window.BragiMetadataModal.open(relPath);
+}
 
-async function openMetadataModal(relPath) {
-  const modal = $("metadata-modal");
-  if (!modal) return;
-  const track = state.allFiles.find((f) => f.path === relPath);
-
-  state.metadataModal.open = true;
-  state.metadataModal.song = null;
-  state.metadataModal.tab = "overview";
-  state.metadataModal.confirmingDelete = false;
-  state.metadataModal.deleting = false;
-
-  modal.hidden = false;
-  document.body.style.overflow = "hidden";
-
-  $("modal-song-title").textContent = track && track.title ? track.title : basenameNoExt(relPath);
-  $("modal-song-sub").textContent = "Loading saved metadata…";
-  $("modal-cover").innerHTML = DEFAULT_COVER_SVG;
-  $("metadata-copy").disabled = true;
-  if ($("metadata-match-btn")) $("metadata-match-btn").disabled = true;
-  if ($("metadata-delete-btn")) $("metadata-delete-btn").disabled = true;
-  if ($("metadata-ignore-btn")) $("metadata-ignore-btn").disabled = true;
-  $("metadata-body").innerHTML = `<div class="muted-inline">Loading metadata…</div>`;
-  document.querySelectorAll("[data-meta-tab]").forEach((b) => b.classList.toggle("active", b.dataset.metaTab === "overview"));
-
-  try {
-    let songId = track && track.id ? track.id : null;
-    if (!songId) {
-      const q = await api(`/api/v1/songs?q=${encodeURIComponent(relPath)}&limit=100`);
-      const match = (q.songs || []).find((s) => s.audio && s.audio.path === relPath);
-      if (match) songId = match.id;
+async function handleLibrarySongDeleted(relPath) {
+  if (relPath && state.currentPlayingPath === relPath) {
+    const audio = $("audio-player");
+    if (audio) {
+      audio.pause();
+      audio.removeAttribute("src");
+      audio.load();
     }
-
-    if (!songId) {
-      $("modal-song-sub").textContent = relPath;
-      $("metadata-body").innerHTML = `
-        <div class="empty" style="text-align:left;">
-          This audio file is not in the metadata index yet.<br>
-          <button type="button" class="btn btn-outline-accent btn-sm" style="margin-top:10px;" data-rescan-for-modal="${esc(relPath)}">Scan music folder &amp; load metadata</button>
-        </div>`;
-      return;
-    }
-
-    const song = await api(`/api/v1/songs/${encodeURIComponent(songId)}`);
-    // Ignore response if user closed modal before fetch completed.
-    if (!state.metadataModal.open) return;
-    state.metadataModal.song = song;
-    $("metadata-copy").disabled = false;
-    if ($("metadata-delete-btn")) $("metadata-delete-btn").disabled = !song.id;
-    if ($("metadata-ignore-btn")) $("metadata-ignore-btn").disabled = !song.id;
-    renderMetadataModal();
-  } catch (err) {
-    if (!state.metadataModal.open) return;
-    $("metadata-body").innerHTML = `<div class="form-error">${esc(err.message)}</div>`;
+    $("player-bar").hidden = true;
+    document.body.classList.remove("player-open");
+    state.currentPlayingPath = null;
   }
-}
-
-function closeMetadataModal() {
-  state.metadataModal.open = false;
-  state.metadataModal.song = null;
-  state.metadataModal.confirmingDelete = false;
-  const modal = $("metadata-modal");
-  if (modal) modal.hidden = true;
-  document.body.style.overflow = "";
-}
-
-function metaRow(label, html) {
-  if (html === null || html === undefined || html === "") return "";
-  return `<div class="meta-row"><span class="meta-label">${esc(label)}</span><span class="meta-value">${html}</span></div>`;
-}
-
-function plain(v) {
-  if (v === null || v === undefined || v === "") return null;
-  return esc(v);
-}
-
-function chips(arr) {
-  if (!Array.isArray(arr) || !arr.length) return null;
-  return `<div class="chip-list">${arr.map((x) => `<span class="chip">${esc(x)}</span>`).join("")}</div>`;
-}
-
-function yesNo(val) {
-  if (val === null || val === undefined) return null;
-  return val ? `<span style="color:var(--green);font-weight:600;">Yes</span>` : `<span style="color:var(--muted);">No</span>`;
-}
-
-function fmtDurationSec(sec) {
-  if (sec === null || sec === undefined || Number.isNaN(Number(sec))) return null;
-  const s = Number(sec);
-  const m = Math.floor(s / 60);
-  const rem = (s % 60).toFixed(1).padStart(4, "0");
-  return `${m}:${rem} (${s.toFixed(1)}s)`;
-}
-
-function fmtIso(iso) {
-  if (!iso) return null;
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return esc(iso);
-  return esc(d.toLocaleString());
-}
-
-function fmtStars(r) {
-  if (!r) return null;
-  return esc("★".repeat(r) + "☆".repeat(Math.max(0, 5 - r))) + ` (${r}/5)`;
-}
-
-function safeLink(url, label) {
-  if (!url || typeof url !== "string" || !url.startsWith("http")) return null;
-  return `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer" style="color:var(--accent)">${esc(label || url)}</a>`;
-}
-
-function renderKvTree(obj, depth = 0) {
-  if (obj === null || obj === undefined) return `<span class="muted-inline">null</span>`;
-  if (typeof obj !== "object") return `<span class="kv-val">${esc(String(obj))}</span>`;
-  const entries = Object.entries(obj);
-  if (!entries.length) return `<span class="muted-inline">${Array.isArray(obj) ? "[]" : "{}"} (empty)</span>`;
-  if (depth >= 5) {
-    return `<pre class="meta-code">${esc(JSON.stringify(obj, null, 2))}</pre>`;
-  }
-
-  let html = `<div class="kv-tree">`;
-  for (const [k, v] of entries) {
-    if (v !== null && typeof v === "object" && Object.keys(v).length > 0 && !(Array.isArray(v) && v.every((x) => typeof x !== "object"))) {
-      html += `<details><summary>${esc(k)} <span style="opacity:0.65">(${Array.isArray(v) ? v.length + " items" : "object"})</span></summary><div style="padding-left:12px;border-left:1px solid var(--border);margin:4px 0 6px;">${renderKvTree(v, depth + 1)}</div></details>`;
-    } else {
-      const valText = typeof v === "object" && v !== null ? JSON.stringify(v) : (v === null ? "null" : String(v));
-      html += `<div class="kv-entry"><span class="kv-key">${esc(k)}</span><span class="kv-val">${esc(valText)}</span></div>`;
-    }
-  }
-  return html + `</div>`;
-}
-
-function renderMetadataOverview(song) {
-  const a = song.audio || {};
-  const art = song.artwork || {};
-  const lib = song.library || {};
-  const src = song.source || {};
-  const pb = song.playback || {};
-  const lyr = song.lyrics || {};
-
-  const matchLabel = lib.matched
-    ? `<span style="color:var(--green);font-weight:600;">✓ Matched</span>`
-    : `<span style="color:var(--muted);">Not matched</span>`;
-
-  const sections = [];
-
-  sections.push(`<section class="meta-section">
-    <h3>Song tags</h3>
-    ${metaRow("Title", plain(song.title))}
-    ${metaRow("Artist", plain(song.artist))}
-    ${metaRow("Artists", chips(song.artists))}
-    ${metaRow("Album", plain(song.album))}
-    ${metaRow("Album artist", plain(song.album_artist))}
-    ${metaRow("Track #", plain(song.track_number))}
-    ${metaRow("Disc #", plain(song.disc_number))}
-    ${metaRow("Genres", chips(song.genres))}
-    ${metaRow("User tags", chips(song.tags))}
-    ${metaRow("Mood", chips(song.mood))}
-    ${metaRow("Release date", plain(song.release_date))}
-    ${metaRow("Year", plain(song.year))}
-    ${metaRow("BPM", plain(song.bpm))}
-    ${metaRow("Musical key", plain(song.musical_key))}
-    ${metaRow("Language", plain(song.language))}
-    ${metaRow("ISRC", plain(song.isrc))}
-    ${metaRow("Song UUID", `<span class="kv-val">${esc(song.id)}</span>`)}
-  </section>`);
-
-  sections.push(`<section class="meta-section">
-    <h3>Audio &amp; file</h3>
-    ${metaRow("Relative path", `<span class="kv-val">${esc(a.path)}</span>`)}
-    ${metaRow("Format / codec", plain(`${a.container || ""} / ${a.codec || ""}`))}
-    ${metaRow("Duration", fmtDurationSec(a.duration))}
-    ${metaRow("Bitrate", a.bitrate ? `${Math.round(a.bitrate / 1000)} kbps` : null)}
-    ${metaRow("Sample rate", a.sample_rate ? `${esc(a.sample_rate)} Hz` : null)}
-    ${metaRow("Channels", plain(a.channels))}
-    ${metaRow("File size", formatBytes(a.size_bytes))}
-    ${metaRow("Lossless", yesNo(a.lossless))}
-    ${metaRow("ReplayGain gain", a.replaygain_track_gain_db != null ? `${a.replaygain_track_gain_db} dB` : null)}
-    ${metaRow("Embedded cover", yesNo(art.embedded))}
-    ${art.mime_type ? metaRow("Cover MIME", plain(art.mime_type)) : ""}
-    ${metaRow("Stream URL", a.stream_url ? `<a href="${esc(a.stream_url)}" target="_blank" rel="noopener noreferrer" style="color:var(--accent)">${esc(a.stream_url)}</a>` : null)}
-  </section>`);
-
-  sections.push(`<section class="meta-section">
-    <h3>Library &amp; matching</h3>
-    ${metaRow("Matched", matchLabel)}
-    ${lib.matched ? metaRow("Match sources", chips(lib.match_sources) || plain("enrichment")) : ""}
-    ${lib.matched ? metaRow("Matched at", fmtIso(lib.matched_at)) : ""}
-    ${metaRow("Rating", fmtStars(lib.rating))}
-    ${metaRow("Favorite", yesNo(lib.favorite))}
-    ${metaRow("Play count", plain(lib.play_count))}
-    ${metaRow("Skip count", plain(lib.skip_count))}
-    ${metaRow("Last played", fmtIso(lib.last_played_at))}
-    ${metaRow("Date added", fmtIso(lib.date_added))}
-    ${lib.notes ? metaRow("Notes", plain(lib.notes)) : ""}
-    ${metaRow("Trim start", pb.trim_start_ms ? `${pb.trim_start_ms} ms` : "0 ms")}
-    ${metaRow("Trim end", pb.trim_end_ms != null ? `${pb.trim_end_ms} ms` : "Play to end")}
-  </section>`);
-
-  // Lyrics section
-  const hasPlain = lyr.plain && lyr.plain.trim();
-  const synced = Array.isArray(lyr.synced) ? lyr.synced : [];
-  if (hasPlain || synced.length) {
-    let lHtml = "";
-    if (hasPlain) {
-      lHtml += `<div style="margin-bottom:10px;"><div class="muted-inline" style="margin-bottom:5px;">Plain lyrics</div><pre class="meta-code" style="max-height:180px;">${esc(lyr.plain)}</pre></div>`;
-    }
-    if (synced.length) {
-      const lrcLines = synced.map((line) => {
-        const ms = Math.max(0, Number(line.time_ms) || 0);
-        const mm = String(Math.floor(ms / 60000)).padStart(2, "0");
-        const ss = String(Math.floor((ms % 60000) / 1000)).padStart(2, "0");
-        const cs = String(Math.floor((ms % 1000) / 10)).padStart(2, "0");
-        return `[${mm}:${ss}.${cs}] ${line.text || ""}`;
-      }).join("\n");
-      lHtml += `<div><div class="muted-inline" style="margin-bottom:5px;">Synced lyrics (${synced.length} lines, LRC format)</div><pre class="meta-code" style="max-height:200px;">${esc(lrcLines)}</pre></div>`;
-    }
-    sections.push(`<section class="meta-section full-span"><h3>Lyrics</h3>${lHtml}</section>`);
-  }
-
-  // Source section
-  const hasSource = src.provider || src.id || src.url || src.title;
-  if (hasSource) {
-    sections.push(`<section class="meta-section full-span">
-      <h3>Source (YouTube / origin)</h3>
-      <div class="meta-grid" style="gap: 6px 38px;">
-        <div>
-          ${metaRow("Provider", plain(src.provider))}
-          ${metaRow("Source ID", plain(src.id))}
-          ${metaRow("URL", safeLink(src.url, src.url) || plain(src.url))}
-          ${metaRow("Original title", plain(src.title))}
-        </div>
-        <div>
-          ${metaRow("Channel", safeLink(src.channel_url, src.channel) || plain(src.channel))}
-          ${metaRow("Upload date", plain(src.upload_date))}
-          ${metaRow("Source duration", src.duration != null ? `${Number(src.duration).toFixed(1)}s` : null)}
-          ${metaRow("Categories", chips(src.categories))}
-          ${metaRow("Source tags", chips(src.tags))}
-        </div>
-      </div>
-      ${src.description ? `<details style="margin-top:10px;"><summary class="muted-inline" style="cursor:pointer;">Show full description (${src.description.length} chars)</summary><pre class="meta-code" style="margin-top:8px;max-height:220px;">${esc(src.description)}</pre></details>` : ""}
-    </section>`);
-  }
-
-  // External IDs and credits
-  sections.push(`<section class="meta-section">
-    <h3>External IDs</h3>
-    ${renderKvTree(song.external_ids || {})}
-  </section>`);
-  sections.push(`<section class="meta-section">
-    <h3>Credits</h3>
-    ${renderKvTree(song.credits || {})}
-  </section>`);
-
-  sections.push(`<section class="meta-section full-span">
-    <h3>Extra &amp; enrichment metadata (extra)</h3>
-    ${renderKvTree(song.extra || {})}
-  </section>`);
-
-  return `<div class="meta-grid">${sections.join("")}</div>`;
-}
-
-function renderMetadataModal() {
-  const song = state.metadataModal.song;
-  const modal = $("metadata-modal");
-  if (!modal || !song || modal.hidden) return;
-
-  $("modal-song-title").textContent = song.title || (song.audio && song.audio.filename) || "Song";
-  const subParts = [song.artist, song.album].filter(Boolean);
-  $("modal-song-sub").textContent = subParts.length ? subParts.join(" · ") : (song.audio && song.audio.path) || "";
-
-  const coverEl = $("modal-cover");
-  if (song.artwork && song.artwork.url) {
-    coverEl.innerHTML = `<img src="${esc(song.artwork.url)}" alt="Album cover" onerror="this.style.display='none'">`;
-  } else {
-    coverEl.innerHTML = DEFAULT_COVER_SVG;
-  }
-
-  document.querySelectorAll("[data-meta-tab]").forEach((b) => {
-    b.classList.toggle("active", b.dataset.metaTab === state.metadataModal.tab);
-  });
-
-  const body = $("metadata-body");
-  if ($("metadata-ignore-btn")) {
-    const ign = !!(song.library && song.library.enrich_ignored);
-    $("metadata-ignore-btn").textContent = ign ? "Ignored ✓" : "Ignore enrich";
-    $("metadata-ignore-btn").classList.toggle("active-ignore", ign);
-    $("metadata-ignore-btn").disabled = state.metadataModal.deleting;
-  }
-  if ($("metadata-match-btn")) $("metadata-match-btn").disabled = false;
-  if ($("metadata-delete-btn")) {
-    $("metadata-delete-btn").disabled = state.metadataModal.deleting;
-    $("metadata-delete-btn").textContent = "Delete…";
-  }
-
-  if (state.metadataModal.confirmingDelete) {
-    const a = song.audio || {};
-    const sidecarName = `${a.filename || "file"}.json`;
-    body.innerHTML = `
-      <div class="delete-warn-card">
-        <h3>Permanently delete song and its metadata?</h3>
-        <p class="muted-inline" style="margin:0;">This permanently deletes the files from your music share (NFS). This cannot be undone.</p>
-        <div class="delete-file-list">
-          <div>• Audio file: <strong style="color:#fca5a5;">${esc(a.path || a.filename)}</strong></div>
-          <div>• Metadata file: <strong style="color:#fca5a5;">${esc(sidecarName)}</strong> (next to audio)</div>
-        </div>
-        <div class="muted-inline" style="margin-bottom:14px;">
-          Also removes embedded tags/cover art (inside the MP3), removes the song from <strong>all playlists</strong>, updates <code>bragi-catalog.json</code>, and clears any pending review proposals for it.
-        </div>
-        <div id="delete-error" class="form-error" hidden></div>
-        <div style="display:flex;gap:10px;flex-wrap:wrap;">
-          <button type="button" class="btn btn-danger-solid" id="confirm-delete-btn" data-delete-action="confirm-delete" ${state.metadataModal.deleting ? "disabled" : ""}>${state.metadataModal.deleting ? "Deleting…" : "Delete permanently"}</button>
-          <button type="button" class="btn btn-ghost" data-delete-action="cancel-delete" ${state.metadataModal.deleting ? "disabled" : ""}>Cancel</button>
-        </div>
-      </div>`;
-    return;
-  }
-
-  if (state.metadataModal.tab === "json") {
-    body.innerHTML = `<pre class="meta-code" style="max-height:none;">${esc(JSON.stringify(song, null, 2))}</pre>`;
-  } else {
-    body.innerHTML = renderMetadataOverview(song);
-  }
-}
-
-async function toggleMetadataIgnore() {
-  const song = state.metadataModal.song;
-  if (!song || !song.id || state.metadataModal.deleting) return;
-  const btn = $("metadata-ignore-btn");
-  if (btn) btn.disabled = true;
-  try {
-    const curIgnored = !!(song.library && song.library.enrich_ignored);
-    const updated = await api(`/api/v1/songs/${encodeURIComponent(song.id)}/ignore`, {
-      method: "POST",
-      body: { ignored: !curIgnored },
-    });
-    state.metadataModal.song = updated;
-    state.metadataModal.confirmingDelete = false;
-    renderMetadataModal();
-    await Promise.allSettled([loadLibrary(), pollProposals()]);
-    showToast(updated.library && updated.library.enrich_ignored
-      ? "Song ignored — skipped on future Enrich library runs."
-      : "Song unignored — included in Enrich library runs again.");
-  } catch (err) {
-    showToast(`Could not update ignore setting: ${err.message}`, "error");
-  } finally {
-    if (state.metadataModal.open && $("metadata-ignore-btn")) $("metadata-ignore-btn").disabled = false;
-  }
-}
-
-async function deleteCurrentSong() {
-  const song = state.metadataModal.song;
-  if (!song || !song.id || state.metadataModal.deleting) return;
-  state.metadataModal.deleting = true;
-  renderMetadataModal();
-
-  try {
-    const res = await api(`/api/v1/songs/${encodeURIComponent(song.id)}?delete_audio=true`, {
-      method: "DELETE",
-    });
-    const relPath = song.audio ? song.audio.path : null;
-    const title = song.title || relPath;
-
-    // If this track is currently playing in the bottom player, stop and clear it.
-    if (relPath && state.currentPlayingPath === relPath) {
-      const audio = $("audio-player");
-      if (audio) {
-        audio.pause();
-        audio.removeAttribute("src");
-        audio.load();
-      }
-      $("player-bar").hidden = true;
-      document.body.classList.remove("player-open");
-      state.currentPlayingPath = null;
-    }
-
-    closeMetadataModal();
-    state.allFiles = (state.allFiles || []).filter((f) => f.path !== relPath);
-    await Promise.allSettled([loadLibrary(), pollProposals()]);
-
-    const warnings = res.warnings || [];
-    if (warnings.length) {
-      showToast(`Deleted audio file, but ${warnings.join("; ")}`, "warn");
-    } else {
-      showToast(`Deleted "${title}" and its metadata permanently.`);
-    }
-  } catch (err) {
-    state.metadataModal.deleting = false;
-    if (state.metadataModal.open && state.metadataModal.confirmingDelete) {
-      renderMetadataModal();
-      const errBox = $("delete-error");
-      if (errBox) {
-        errBox.textContent = err.message;
-        errBox.hidden = false;
-      }
-    } else {
-      showToast(`Could not delete song: ${err.message}`, "error");
-    }
-  }
-}
-
-function showToast(message, kind = "ok") {
-  const old = $("bragi-toast");
-  if (old) old.remove();
-  const el = document.createElement("div");
-  el.id = "bragi-toast";
-  el.className = `toast ${kind === "ok" ? "" : kind}`;
-  el.textContent = message;
-  document.body.appendChild(el);
-  setTimeout(() => { if (el.parentNode) el.remove(); }, 4500);
-}
-
-async function copyMetadataJson() {
-  const song = state.metadataModal.song;
-  const btn = $("metadata-copy");
-  if (!song || !btn) return;
-  const text = JSON.stringify(song, null, 2);
-  let ok = false;
-  try {
-    if (navigator.clipboard && window.isSecureContext) {
-      await navigator.clipboard.writeText(text);
-      ok = true;
-    }
-  } catch (_err) {
-    ok = false;
-  }
-  if (!ok) {
-    try {
-      const ta = document.createElement("textarea");
-      ta.value = text;
-      ta.style.position = "fixed";
-      ta.style.opacity = "0";
-      document.body.appendChild(ta);
-      ta.select();
-      ok = document.execCommand("copy");
-      ta.remove();
-    } catch (_err) {
-      ok = false;
-    }
-  }
-  btn.textContent = ok ? "Copied!" : "Copy failed";
-  setTimeout(() => { btn.textContent = "Copy JSON"; }, 1600);
+  state.allFiles = (state.allFiles || []).filter((f) => f.path !== relPath);
+  await Promise.allSettled([loadLibrary(), pollProposals()]);
 }
 
 // ------------------------------------------------ Review & manual match modal
@@ -1957,6 +1463,14 @@ async function pollTick() {
 }
 
 document.addEventListener("DOMContentLoaded", () => {
+  if (window.BragiMetadataModal) {
+    window.BragiMetadataModal.init({
+      getTrack: (relPath) => (state.allFiles || []).find((f) => f.path === relPath) || null,
+      onManualMatch: (songId) => openManualSearch(songId, false),
+      onDeleted: (relPath) => handleLibrarySongDeleted(relPath),
+      onChanged: () => Promise.allSettled([loadLibrary(), pollProposals()]),
+    });
+  }
   bindEvents();
   loadConfig();
   pollTick();

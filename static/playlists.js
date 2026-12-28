@@ -1,6 +1,5 @@
 "use strict";
 
-const MAX_PICKER_ROWS = 200;
 
 const state = {
   playlists: [],
@@ -259,7 +258,7 @@ function renderDetail() {
         <span class="pd-pos">${idx + 1}</span>
         <input type="checkbox" class="pd-check" data-idx="${idx}" ${checked} aria-label="Select ${esc(title)}">
         <div class="pd-info">
-          <div class="pd-title" title="${esc(s && s.audio ? s.audio.path : title)}">${esc(title)}</div>
+          <div class="pd-title" title="${esc(s && s.audio ? s.audio.path : title)}">${s && s.audio ? `<button type="button" class="track-title-btn" data-info-path="${esc(s.audio.path)}">${esc(title)}</button>` : esc(title)}</div>
           <div class="pd-sub">${artist ? esc(artist) + (dur ? " · " + esc(dur) : "") : (missing ? "File not currently on share" : esc(dur))}</div>
           ${s ? otherPlaylistsHtml(s.id, pl.id) : ""}
         </div>
@@ -346,7 +345,7 @@ function renderPicker() {
     return;
   }
 
-  box.innerHTML = visible.slice(0, MAX_PICKER_ROWS).map(({ s, already }) => {
+  box.innerHTML = visible.map(({ s, already }) => {
     const checked = !already && state.selectedAddIds.has(s.id) ? "checked" : "";
     const dur = s.audio ? fmtTrackDur(s.audio.duration) : "";
     const extraBadges = otherPlaylistsHtml(s.id, pl.id);
@@ -354,20 +353,14 @@ function renderPicker() {
       <div class="pick-row${already ? " already-in" : ""}" data-pick-sid="${esc(s.id)}" title="${already ? "Already in this playlist" : "Click to select/deselect"}">
         <input type="checkbox" class="pick-check" data-sid="${esc(s.id)}" ${checked} ${already ? "disabled" : ""} aria-label="Select ${esc(s.title || s.id)}">
         <div class="pick-info">
-          <div class="pd-title">${esc(s.title || s.audio.filename)}</div>
+          <div class="pd-title"><button type="button" class="track-title-btn" title="Click to view metadata — ${esc(s.title || s.audio.filename)}" data-info-path="${esc(s.audio.path)}">${esc(s.title || s.audio.filename)}</button></div>
           <div class="pd-sub">${esc([s.artist, dur].filter(Boolean).join(" · "))}</div>
           ${already ? `<span class="in-pl-chip">In playlist ✓</span>` : ""}${extraBadges}
         </div>
       </div>`;
   }).join("");
 
-  const more = $("pick-more");
-  if (visible.length > MAX_PICKER_ROWS) {
-    more.hidden = false;
-    more.textContent = `Showing first ${MAX_PICKER_ROWS} of ${visible.length} matching songs — "Add all visible" adds all ${addableVisible.length} new songs.`;
-  } else {
-    more.hidden = true;
-  }
+  $("pick-more").hidden = true;
 }
 
 // ---------------------------------------------------------- actions
@@ -405,8 +398,7 @@ async function createPlaylist(ev) {
     errBox.hidden = false;
   } finally {
     setBusy(false);
-    renderPlaylistList();
-    renderDetail();
+    renderAll();
   }
 }
 
@@ -438,7 +430,7 @@ async function saveEdit() {
     errBox.hidden = false;
   } finally {
     setBusy(false);
-    renderDetail();
+    renderAll();
   }
 }
 
@@ -459,7 +451,7 @@ async function deleteActivePlaylist() {
     showToast(`Could not delete playlist: ${err.message}`, "error");
   } finally {
     setBusy(false);
-    renderDetail();
+    renderAll();
   }
 }
 
@@ -487,7 +479,7 @@ async function moveTrack(fromIdx, dir) {
     showToast(`Could not reorder: ${err.message}`, "error");
   } finally {
     setBusy(false);
-    renderDetail();
+    renderAll();
   }
 }
 
@@ -764,7 +756,7 @@ function bindEvents() {
   $("pick-results").addEventListener("click", (ev) => {
     const row = ev.target.closest(".pick-row");
     if (!row || row.classList.contains("already-in")) return;
-    if (ev.target.tagName === "INPUT") return; // handled by 'change' listener
+    if (ev.target.tagName === "INPUT" || ev.target.closest("[data-info-path]")) return; // handled by 'change' listener
     const cb = row.querySelector(".pick-check");
     if (!cb || cb.disabled) return;
     cb.checked = !cb.checked;
@@ -822,6 +814,28 @@ function bindEvents() {
 }
 
 document.addEventListener("DOMContentLoaded", async () => {
+  if (window.BragiMetadataModal) {
+    window.BragiMetadataModal.init({
+      showManualMatch: false,
+      onDeleted: async (relPath) => {
+        const audio = $("pl-audio");
+        const cur = state.playQueue[state.playIndex];
+        if (relPath && cur && cur.audio && cur.audio.path === relPath) {
+          if (audio) { audio.pause(); audio.removeAttribute("src"); audio.load(); }
+          $("pl-player-bar").hidden = true;
+          document.body.classList.remove("player-open");
+          state.playIndex = -1;
+        }
+        await Promise.all([loadSongs(), loadPlaylists()]);
+        renderAll();
+      },
+      onChanged: async () => {
+        await loadSongs();
+        renderDetail();
+        renderPicker();
+      },
+    });
+  }
   bindEvents();
   renderAll();
   await loadConfigInfo();

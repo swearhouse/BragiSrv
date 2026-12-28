@@ -42,8 +42,13 @@ def test_playlists_page_and_navigation_routes(pl_page_env):
     assert 'id="pd-remove-selected-btn"' in html
     assert 'id="pick-add-visible-btn"' in html
     assert "playlists.js" in html
+    # Shared metadata modal partial included on /playlists (loaded without index's app.js).
+    assert 'id="metadata-modal"' in html and 'id="metadata-delete-btn"' in html
+    assert "metadata-modal.js" in html
+    assert "static/app.js" not in html
 
     home = c.get("/").data.decode("utf-8")
+    assert "metadata-modal.js" in home
     assert 'href="/playlists"' in home
     assert "/playlists" in home
 
