@@ -17,6 +17,7 @@ const state = {
   activeEnrichJobs: 0,
   activeEnrichSongIds: new Set(),
   metadataModal: { open: false, song: null, tab: "overview", confirmingDelete: false, deleting: false },
+  pollInFlight: {},
   activeEnrichJobObj: null,
   review: {
     open: false,
@@ -176,6 +177,8 @@ function updateQualityState() {
 // --------------------------------------------------------------------- Jobs
 
 async function pollJobs() {
+  if (state.pollInFlight.jobs) return;
+  state.pollInFlight.jobs = true;
   try {
     const data = await api("/api/jobs");
     state.activeDownloadJobs = data.active || 0;
@@ -212,6 +215,8 @@ async function pollJobs() {
     }
   } catch (_err) {
     // Keep last known state; next poll will retry.
+  } finally {
+    state.pollInFlight.jobs = false;
   }
 }
 
@@ -391,7 +396,7 @@ function renderLibrary() {
           <div class="track-name-row"><button type="button" class="track-title-btn" title="Click to view metadata — ${esc(displayTitle)}" data-info-path="${esc(path)}">${esc(displayTitle)}</button>${matchedBadge}</div>
           <div class="track-sub" title="${esc(f.name)}">${folder ? esc(folder) + " · " : ""}${esc(subLine)}</div>
         </div>
-        ${f.id ? `<button type="button" class="track-enrich" title="Enrich metadata from MusicBrainz & Deezer" aria-label="Enrich ${esc(displayTitle)}" data-enrich-song="${esc(f.id)}">
+        ${f.id ? `<button type="button" class="track-enrich" title="Match metadata manually (edit search first)" aria-label="Match ${esc(displayTitle)}" data-enrich-song="${esc(f.id)}">
           <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h11m0 0-3-3m3 3-3 3M20 17H9m0 0 3 3m-3-3 3-3"/></svg>
         </button>` : ""}
         <div class="track-right">
@@ -649,6 +654,7 @@ function bindEvents() {
       const sel = $("done-pick-song");
       if (sel && sel.value) openManualSearch(sel.value, false);
     } else if (action === "manual-search") runManualSearch();
+    else if (action === "auto-suggest") runAutoSuggestForManualSong();
     else if (action === "manual-pick") applyManualCandidate(btn.dataset.source, btn.dataset.candidate);
     else if (action === "cancel-job" && state.activeEnrichJobObj) {
       api(`/api/v1/enrich/${encodeURIComponent(state.activeEnrichJobObj.id)}/cancel`, { method: "POST" })
@@ -681,11 +687,8 @@ function bindEvents() {
     }
     const singleBtn = ev.target.closest("[data-enrich-song]");
     if (singleBtn) {
-      if (state.activeEnrichSongIds.has(singleBtn.dataset.enrichSong)) return;
-      singleBtn.disabled = true;
-      singleBtn.classList.add("busy");
-      await submitEnrichment([singleBtn.dataset.enrichSong]);
-      await pollEnrich();
+      // Open edit-first manual search directly — never start an auto-enrich search on open.
+      openManualSearch(singleBtn.dataset.enrichSong, false);
       return;
     }
     const cancelAllEnrichBtn = ev.target.closest("[data-enrich-cancel-all]");
@@ -777,16 +780,17 @@ async function submitEnrichment(songIds) {
 }
 
 function updateTrackEnrichButtons() {
-  const activeSet = state.activeEnrichSongIds || new Set();
+  // Per-track button opens edit-first manual search (no auto job queued); never lock it.
   document.querySelectorAll("[data-enrich-song]").forEach((btn) => {
-    const busy = activeSet.has(btn.dataset.enrichSong);
-    btn.disabled = busy;
-    btn.classList.toggle("busy", busy);
-    btn.title = busy ? "Enrichment in progress for this track…" : "Enrich metadata from MusicBrainz & Deezer";
+    btn.disabled = false;
+    btn.classList.remove("busy");
+    btn.title = "Match metadata manually (edit search first)";
   });
 }
 
 async function pollEnrich() {
+  if (state.pollInFlight.enrich) return;
+  state.pollInFlight.enrich = true;
   try {
     const data = await api("/api/v1/enrich");
     state.activeEnrichJobs = data.active || 0;
@@ -826,6 +830,8 @@ async function pollEnrich() {
     }
   } catch (_err) {
     // Retry on next tick.
+  } finally {
+    state.pollInFlight.enrich = false;
   }
 }
 
@@ -1351,6 +1357,8 @@ function buildManualQueryForSong(songId) {
 }
 
 async function pollProposals() {
+  if (state.pollInFlight.proposals) return;
+  state.pollInFlight.proposals = true;
   try {
     const data = await api("/api/v1/enrich/proposals");
     state.review.proposals = data.proposals || [];
@@ -1365,6 +1373,8 @@ async function pollProposals() {
     }
   } catch (_err) {
     // Keep last known state.
+  } finally {
+    state.pollInFlight.proposals = false;
   }
 }
 
@@ -1594,6 +1604,7 @@ function renderReviewModal(force = false) {
     <div class="manual-search-bar">
       <input type="text" id="manual-query-input" value="${esc(state.review.query)}" placeholder="Search artist, song title, album…" autocomplete="off">
       <button type="button" class="btn btn-primary" id="manual-search-btn" data-review-action="manual-search">Search</button>
+      <button type="button" class="btn btn-outline-accent" data-review-action="auto-suggest" title="Optionally run an automatic MusicBrainz/Deezer match and review its suggestion">Auto-suggest</button>
     </div>
     <div id="manual-warnings"></div>
     <div id="manual-results"><div class="muted-inline">Review or edit the search terms above, then click <strong>Search</strong> (or press Enter) to find candidates. Nothing has been searched yet.</div></div>`;
@@ -1714,6 +1725,37 @@ function renderManualSavedView() {
         <select id="done-pick-song" style="flex:1;min-width:180px;">${songOptions}</select>
         <button type="button" class="btn btn-outline-accent btn-sm" data-review-action="manual-another">Search matches</button>
       </div>` : ""}`;
+}
+
+async function runAutoSuggestForManualSong() {
+  const sid = state.review.targetSongId;
+  if (!sid || state.review.busyAction) return;
+  state.review.busyAction = true;
+  const resBox = $("manual-results");
+  if (resBox) resBox.innerHTML = `<div class="muted-inline">Running automatic match lookup for this song…</div>`;
+  try {
+    const job = await api("/api/v1/enrich", {
+      method: "POST",
+      body: {
+        song_ids: [sid],
+        sources: enrichSources(),
+        apply: false,
+        overwrite: $("enrich-overwrite") ? $("enrich-overwrite").checked : false,
+        fetch_artwork: true,
+      },
+    });
+    state.review.watchJobId = job.id;
+    state.review.watchSongId = sid;
+    state.review.mode = "proposal";
+    state.review.manualShellKey = "";
+    state.review.lastKey = "";
+    state.review.busyAction = false;
+    renderReviewModal(true);
+    await pollEnrich();
+  } catch (err) {
+    state.review.busyAction = false;
+    if (resBox) resBox.innerHTML = `<div class="form-error">${esc(err.message)}</div>`;
+  }
 }
 
 async function applyManualCandidate(source, candidateId) {

@@ -216,7 +216,7 @@ By default, pressing **Enrich** runs in **review mode**: BragiSrv finds the best
 Other details:
 - The **Review (N)** button in the Enrich card reopens pending proposals anytime; proposals persist across restarts (`.bragisrv/proposals.json`).
 - **Accept all** is available in the review dialog when you want to accept multiple proposals at once.
-- **Manual match from any song:** click a song's title to open its metadata pop-up and click **Manual match**, or use the dropdown in the review dialog when the queue is empty.
+- **Manual match from any song:** click a song's **`⇄`** button in the library list (opens edit-first manual search with no auto-search on open), click **Manual match** in a song's metadata pop-up, or use the dropdown in the review dialog when the queue is empty. If you *do* want automatic suggestions for that one song, click **Auto-suggest** inside the manual search window.
 - **No automatic match found:** for single-song searches that find nothing, the review dialog automatically switches to manual search prefilled with the song's title & artist.
 - Want automatic application without review? Pass `"apply": true` in the API request body.
 - **HTTP API**:
