@@ -1,0 +1,11 @@
+.venv
+venv
+.git
+.gitignore
+__pycache__
+*.pyc
+.pytest_cache
+tests
+music
+cookies.txt
+.env

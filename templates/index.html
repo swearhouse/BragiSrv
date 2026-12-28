@@ -1,0 +1,198 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>BragiSrv — YouTube to Music Share</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23f2b84b'/%3E%3Cpath d='M21 8v11.5a3.5 3.5 0 1 1-2-3.16V11l-7 1.8v8.7a3.5 3.5 0 1 1-2-3.16V10l11-2z' fill='%2314161d'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}?v={{ asset_version }}">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-logo" aria-hidden="true">
+        <svg viewBox="0 0 32 32" width="28" height="28">
+          <path d="M21 8v11.5a3.5 3.5 0 1 1-2-3.16V11l-7 1.8v8.7a3.5 3.5 0 1 1-2-3.16V10l11-2z" fill="currentColor"/>
+        </svg>
+      </div>
+      <div>
+        <h1>BragiSrv</h1>
+        <p>YouTube &rarr; Music Share</p>
+      </div>
+    </div>
+    <div class="status-pills">
+      <span id="pill-dir" class="pill" title="Music directory">Checking folder&hellip;</span>
+      <span id="pill-ffmpeg" class="pill">Checking ffmpeg&hellip;</span>
+      <span id="pill-ytdlp" class="pill">yt-dlp</span>
+    </div>
+  </header>
+
+  <main class="layout">
+    <div id="warnings" class="warnings" style="grid-column: 1 / -1;"></div>
+
+    <div class="col-left">
+      <section class="card">
+        <h2>Add from YouTube</h2>
+        <p class="muted">Paste a song link, Shorts link, or several links (one per line). Saved as <code>trk_&lt;videoId&gt;.mp3</code>.</p>
+
+        <form id="download-form" novalidate>
+          <label for="urls" class="sr-only">YouTube links</label>
+          <textarea
+            id="urls"
+            rows="3"
+            placeholder="https://www.youtube.com/watch?v=..."
+            spellcheck="false"
+            autocomplete="off"
+          ></textarea>
+
+          <div class="form-row">
+            <div class="field">
+              <label for="format">Audio format</label>
+              <select id="format">
+                <option value="mp3">MP3</option>
+                <option value="m4a">M4A (AAC)</option>
+                <option value="best">Original audio (no re-encode)</option>
+              </select>
+            </div>
+            <div class="field" id="quality-field">
+              <label for="quality" id="quality-label">Bitrate</label>
+              <select id="quality">
+                <option value="320">320 kbps (best)</option>
+                <option value="256">256 kbps</option>
+                <option value="192">192 kbps</option>
+                <option value="128">128 kbps</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="checks">
+            <label class="check">
+              <input type="checkbox" id="playlist">
+              <span>Download full playlist</span>
+            </label>
+          </div>
+
+          <div id="form-error" class="form-error" hidden></div>
+
+          <div class="form-actions">
+            <button type="submit" id="submit-btn" class="btn btn-primary">
+              <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+                <path d="M12 3v12m0 0 4.5-4.5M12 15 7.5 10.5M5 19h14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+              </svg>
+              <span>Add to library</span>
+            </button>
+            <span class="hint">Saves to <code id="dir-hint">music share</code></span>
+          </div>
+        </form>
+      </section>
+
+      <section class="card">
+        <div class="card-header">
+          <div>
+            <h2>Enrich metadata</h2>
+            <p class="muted">Fill in album, genres, BPM, ISRC, MusicBrainz IDs &amp; cover art.</p>
+          </div>
+        </div>
+
+        <div class="checks">
+          <label class="check">
+            <input type="checkbox" id="enrich-src-deezer" checked>
+            <span>Deezer</span>
+          </label>
+          <label class="check">
+            <input type="checkbox" id="enrich-src-mb" checked>
+            <span>MusicBrainz</span>
+          </label>
+        </div>
+
+        <div class="checks checks-col">
+          <label class="check">
+            <input type="checkbox" id="enrich-artwork" checked>
+            <span>Embed album cover art into MP3</span>
+          </label>
+          <label class="check" title="When off, existing title/artist tags are kept and only missing fields are filled.">
+            <input type="checkbox" id="enrich-overwrite">
+            <span>Overwrite existing title &amp; artist tags</span>
+          </label>
+          <label class="check" title="Skips songs that were already matched by an earlier enrichment run.">
+            <input type="checkbox" id="enrich-only-unenriched" checked>
+            <span>Skip songs already matched</span>
+          </label>
+        </div>
+
+        <div class="form-actions">
+          <button type="button" id="enrich-btn" class="btn btn-outline-accent"><span>Enrich library</span></button>
+          <span class="hint">MusicBrainz allows ~1 req/sec</span>
+        </div>
+        <div id="enrich-error" class="form-error" style="margin-top:10px;" hidden></div>
+        <div id="enrich-status" class="enrich-status" hidden></div>
+      </section>
+
+      <section class="card">
+        <div class="card-header">
+          <div class="header-title">
+            <h2>Download queue</h2>
+            <span id="queue-badge" class="count-badge" hidden></span>
+          </div>
+          <button id="clear-jobs" class="btn btn-ghost btn-sm" type="button">Clear finished</button>
+        </div>
+        <div id="jobs-list" class="jobs-list"></div>
+      </section>
+    </div>
+
+    <div class="col-right">
+      <section class="card card-library">
+        <div class="card-header">
+          <div>
+            <h2>Music share library</h2>
+            <p id="library-summary" class="muted">Loading tracks&hellip;</p>
+          </div>
+          <button id="refresh-library" class="btn btn-ghost btn-sm" type="button">&#8635; Refresh</button>
+        </div>
+        <div class="search-box">
+          <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+            <circle cx="11" cy="11" r="7" fill="none" stroke="currentColor" stroke-width="2"/>
+            <path d="m20 20-3.8-3.8" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+          </svg>
+          <input type="search" id="library-filter" placeholder="Filter by title or filename&hellip;" autocomplete="off">
+        </div>
+        <div id="library-list" class="library-list"></div>
+      </section>
+    </div>
+  </main>
+
+  <div id="player-bar" class="player-bar" hidden>
+    <div class="player-info">
+      <div id="player-title" class="player-title"></div>
+      <div id="player-sub" class="player-sub">Now playing</div>
+    </div>
+    <audio id="audio-player" controls preload="none"></audio>
+    <button id="player-close" class="btn btn-ghost btn-icon" title="Stop playback" aria-label="Stop playback">&#10005;</button>
+  </div>
+
+  <div id="metadata-modal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="modal-song-title">
+    <div class="modal-card">
+      <div class="modal-header">
+        <div class="modal-cover" id="modal-cover" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="28" height="28"><path d="M9 18V5l12-2v13M9 9l12-2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><circle cx="6" cy="18" r="3" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="18" cy="16" r="3" fill="none" stroke="currentColor" stroke-width="1.8"/></svg>
+        </div>
+        <div class="modal-head-text">
+          <h2 id="modal-song-title">Loading&hellip;</h2>
+          <p id="modal-song-sub" class="modal-sub"></p>
+        </div>
+        <button type="button" id="metadata-close" class="btn btn-ghost btn-icon" title="Close (Esc)" aria-label="Close metadata">&#10005;</button>
+      </div>
+      <div class="modal-toolbar">
+        <div class="tab-group" role="tablist">
+          <button type="button" class="tab-btn active" data-meta-tab="overview" role="tab">Overview</button>
+          <button type="button" class="tab-btn" data-meta-tab="json" role="tab">Raw JSON</button>
+        </div>
+        <button type="button" id="metadata-copy" class="btn btn-ghost btn-sm">Copy JSON</button>
+      </div>
+      <div id="metadata-body" class="modal-body"></div>
+    </div>
+  </div>
+
+  <script src="{{ url_for('static', filename='app.js') }}?v={{ asset_version }}"></script>
+</body>
+</html>

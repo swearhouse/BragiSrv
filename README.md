@@ -1,0 +1,231 @@
+# BragiSrv
+
+A small self-hosted web app that downloads YouTube audio with **yt-dlp** and writes **MP3** files straight to your music share (NFS mount, mapped drive, or UNC path).
+
+## Features
+
+- Web UI to paste one or many YouTube links (`watch`, `youtu.be`, Shorts, Music links, playlists).
+- Background download queue (configurable concurrency) — submitting links never blocks the browser.
+- Live progress bars with speed, ETA, playlist position, and **Cancel** support.
+- Converts to MP3 (128–320 kbps) with **ffmpeg**, and embeds title/artist metadata and cover art.
+- Skips songs that already exist on disk instead of overwriting them.
+- Shows your music share's library with instant client-side filtering and a built-in audio player.
+- Cross-platform-safe filenames (`windowsfilenames`) so files work over NFS and SMB/Windows.
+- **Rich, extensible JSON metadata for external player apps** — per-song sidecars (`Song.mp3.json`), playlists with many-to-many song membership, and an all-in-one `bragi-catalog.json` snapshot on the share, plus a matching HTTP API (`/api/v1/...`).
+  - **See [`METADATA_FORMAT.md`](METADATA_FORMAT.md) for the full schema, examples, and integration guide** (including TypeScript types in `schemas/types.ts` and JSON Schema files in `schemas/`).
+
+## How it writes to NFS
+
+The app writes to a normal directory (`MUSIC_DIR`). On a Linux server you mount the NFS export to a local path (for example `/mnt/music`) and point BragiSrv at it — either directly (bare metal / systemd) or by bind-mounting it into the container (`/mnt/music:/music`).
+
+## Quick start with Docker (recommended on a server)
+
+1. **Install Docker + Docker Compose** and **ffmpeg is already included in the image**.
+
+2. **Mount your NFS share on the host** (skip if already mounted):
+
+   ```bash
+   sudo mkdir -p /mnt/music
+   sudo mount -t nfs nas.example.com:/volume1/music /mnt/music
+   ```
+
+   To mount it automatically at boot, add to `/etc/fstab`:
+
+   ```fstab
+   nas.example.com:/volume1/music  /mnt/music  nfs  defaults,_netdev  0  0
+   ```
+
+3. **Configure and start BragiSrv**:
+
+   ```bash
+   cp .env.example .env
+   # Edit .env and set NFS_MOUNT_PATH=/mnt/music (and PORT if you don't want 8080).
+   docker compose up -d --build
+   ```
+
+4. Open **`http://<server-ip>:8080`**.
+
+### NFS permissions note (important)
+
+Many NAS devices enable **`root_squash`** on NFS exports, which maps root to `nobody` and blocks writes. If the UI says the music folder is not writable (or jobs fail with permission errors):
+
+- Give the directory write access for a regular user/group on the NAS, and uncomment `user: "1000:1000"` in `docker-compose.yml` (using your user's UID:GID), **or**
+- Adjust the NFS export permissions / squash settings on your NAS for the server's IP.
+
+### Alternative: Docker mounts NFS directly
+
+If you don't want to mount NFS on the host first, see the commented `driver_opts: type: nfs` block at the bottom of `docker-compose.yml`. Docker then mounts the NFS export straight into `/music`.
+
+## Test locally on Windows (this PC)
+
+The easiest way on this machine — `ffmpeg` is already downloaded to `tools/ffmpeg` and Python dependencies are already in `.venv`:
+
+- **Double-click `start-local.bat`**, or in PowerShell run:
+  ```powershell
+  powershell -NoProfile -ExecutionPolicy Bypass -File .\start-local.ps1
+  ```
+- Opens `http://127.0.0.1:8080` in your browser and saves test downloads to **`local-music\`** inside this project (keeping your real NFS share untouched).
+- To point it at another folder (including a mapped NFS drive or UNC path):
+  ```powershell
+  powershell -NoProfile -ExecutionPolicy Bypass -File .\start-local.ps1 -MusicDir "Z:\Music" -Port 8080
+  ```
+
+## Run without Docker
+
+You need **Python 3.10+**, **ffmpeg** (on `PATH`), and the NFS share mounted.
+
+### Linux
+
+```bash
+sudo apt install ffmpeg python3-venv   # Debian/Ubuntu
+
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+
+export MUSIC_DIR=/mnt/music
+python app.py
+```
+
+Optional systemd unit (`/etc/systemd/system/bragisrv.service`):
+
+```ini
+[Unit]
+Description=BragiSrv YouTube downloader
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/bragisrv
+Environment=MUSIC_DIR=/mnt/music
+Environment=PORT=8080
+ExecStart=/opt/bragisrv/.venv/bin/python /opt/bragisrv/app.py
+Restart=on-failure
+# User=youruser
+
+[Install]
+WantedBy=multi-user.target
+```
+
+### Windows
+
+Mount the NFS share as a drive letter (e.g. `Z:`) or use a UNC path (`\\server\music`).
+
+```powershell
+# Install ffmpeg once (if you don't have it):
+winget install --id Gyan.FFmpeg -e
+
+py -m venv .venv
+.\.venv\Scripts\python -m pip install -r requirements.txt
+$env:MUSIC_DIR = "Z:\Music"
+.\.venv\Scripts\python app.py
+```
+
+By default BragiSrv runs on `http://0.0.0.0:8080` using the **waitress** WSGI server (single process, multi-threaded — required so all threads share one in-memory queue; don't run multiple worker processes against the same app instance).
+
+## Configuration (environment variables)
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `MUSIC_DIR` | `./music` (`/music` in Docker) | Folder where MP3s are saved (your mounted NFS share). |
+| `HOST` | `0.0.0.0` | Listen address. |
+| `PORT` | `8080` | Listen port. |
+| `MAX_CONCURRENT_DOWNLOADS` | `2` | Number of parallel downloads (1–8). |
+| `AUDIO_FORMAT` | `mp3` | Default format: `mp3`, `m4a`, or `best` (no re-encode). |
+| `AUDIO_QUALITY` | `320` | Default bitrate for mp3/m4a: `128`, `192`, `256`, `320`. |
+| `YTDLP_COOKIES_FILE` | unset | Path to a `cookies.txt` file for YouTube authentication. |
+| `YTDLP_PROXY` | unset | Proxy URL passed to yt-dlp. |
+| `YTDLP_PLAYER_CLIENT` | unset | YouTube player client override (e.g. `mweb`, `tv`, `android`) for troubleshooting extractor blocks. |
+| `FFMPEG_LOCATION` | unset | Path to `ffmpeg` binary if it isn't on `PATH`. |
+| `WRITE_SIDECARS` | `1` (`true`) | Write `<audio>.json` sidecar metadata files onto the share. |
+| `SYNC_ID3` | `1` (`true`) | Write metadata edits back into MP3 ID3 tags as well as sidecars. |
+| `YTDLP_JS_RUNTIMES` | auto-detected (`deno`, `node`, `bun`) | Comma-separated JS runtimes for YouTube challenges, or `none` to disable. |
+| `YTDLP_REMOTE_COMPONENTS` | `ejs:github` | Comma-separated yt-dlp remote components (lets Node fetch its EJS solver script; set `""` to disable). |
+
+> **JavaScript runtime for YouTube (yt-dlp 2026+):** modern YouTube player extraction requires a JS runtime (**Deno >= 2.3** or **Node >= 22**) to solve YouTube's signature/`n` challenges and avoid missing formats. BragiSrv auto-detects `deno` / `node` on `PATH`. The Docker image bundles Deno automatically. On Windows/PC, Node 22+ or Deno on PATH is used automatically; Node's EJS solver script is fetched once from GitHub and cached (disable via `YTDLP_REMOTE_COMPONENTS=""` if you prefer offline-only).
+
+## YouTube "Sign in to confirm you're not a bot"
+
+Servers and datacenter/VPS IPs frequently get bot-checked by YouTube. If downloads fail with that message:
+
+1. Export cookies from a browser where you are logged into YouTube using a browser extension such as **"Get cookies.txt LOCALLY"**, or with yt-dlp itself:
+   ```bash
+   yt-dlp --cookies-from-browser firefox --cookies cookies.txt --skip-download "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+   ```
+2. Put `cookies.txt` next to `docker-compose.yml` and uncomment these two lines:
+   - In `environment:` — `YTDLP_COOKIES_FILE: /config/cookies.txt`
+   - In `volumes:` — `./cookies.txt:/config/cookies.txt:ro`
+3. Restart: `docker compose up -d`.
+
+> Keep `cookies.txt` private — it grants access to your YouTube account session. It is excluded from Docker build context and git via `.dockerignore` / `.gitignore`.
+
+## Keeping yt-dlp up to date
+
+YouTube changes its site often, and yt-dlp releases fixes regularly. Rebuild the image periodically to pull a fresh yt-dlp release:
+
+```bash
+docker compose build --no-cache
+docker compose up -d
+```
+
+For bare-metal installs: `.venv/bin/pip install -U yt-dlp` (or `.\.venv\Scripts\python -m pip install -U yt-dlp` on Windows).
+
+## Notes & behavior
+
+- **Only YouTube URLs are accepted** (`youtube.com`, `youtu.be`, `youtube-nocookie.com` and subdomains) — validated on the server to prevent misuse.
+- By default, a link that contains both a video and a playlist (`watch?v=...&list=...`) downloads **only that song** unless **Download full playlist** is checked.
+- Filenames are always **`trk_<youtube_id>.mp3`** (e.g. `trk_zFv2tt8dNo0.mp3`) — short, filesystem-safe, collision-free, and naturally deduplicated. Human-readable `title` and `artist` are stored in the MP3's ID3 tags and sidecar JSON; the BragiSrv library list displays those titles rather than the `trk_...` filenames.
+- Downloaded songs get ID3 metadata and embedded cover art; chapter markers from YouTube chapters are omitted.
+- The queue is kept **in memory**: restarting the service clears job history, but files already written to the share stay there. Existing files are skipped rather than re-downloaded (`overwrites: False`).
+- The library view scans `MUSIC_DIR` recursively (ignoring hidden folders, `@eaDir`, `#recycle`, etc.) and updates automatically when a download finishes.
+
+## Metadata enrichment (MusicBrainz + Deezer)
+
+BragiSrv can look up clean song metadata online from **MusicBrainz** and **Deezer** (both free, no API key required) — great for YouTube downloads whose tags only contain a video title and channel name.
+
+### What it fills in
+- **MusicBrainz:** canonical recording title & artists (when overwrite is enabled), studio album title (prefers Official, non-compilation `Album` releases over compilations), release year/date, **genres**, `musicbrainz_recording` / `musicbrainz_release` / `musicbrainz_artist` IDs in `external_ids`. Cover art fallback via **Cover Art Archive**.
+- **Deezer:** `bpm`, `isrc`, high-resolution album cover art (embedded directly into MP3 ID3 `APIC` tags), `deezer_track` / `deezer_album` / `deezer_artist` IDs, track/disc numbers when Deezer's album matches the chosen album.
+- **Cross-source consistency & match scoring:** candidates are scored on title similarity (penalizing mismatched live/remix/karaoke/sped-up versions), artist similarity, and duration closeness. It prefers original studio releases over compilations/reissues and never writes a compilation's track number onto a different album's title.
+- **Non-destructive by default:** by default it keeps your existing `title` and `artist` and only fills missing fields (plus replacing YouTube's generic `["Music"]` genre and placeholder upload-date `release_date`, and merging IDs). Check **Overwrite existing title & artist tags** to replace them with canonical values.
+- **Saved match flag & green badge:** matched songs get `"matched": true` (plus `matched_at` and `match_sources`) in `library` metadata on the sidecar — and as a custom `TXXX:BRAGI_MATCH` tag inside the MP3 itself. The BragiSrv library list shows a green **✓ Matched** badge next to matched songs. You can filter via `GET /api/v1/songs?matched=true` or set/clear `{"library": {"matched": true/false}}` via `PATCH`.
+- **Provenance:** each enriched song records details in `extra.enrichment` (`status`, `sources`, `score`, per-source scores, `enriched_at`, and any `warnings`).
+- **Resilient to API outages:** MusicBrainz's public server often returns `503 busy`. BragiSrv rate-limits itself to ~1 request/sec and retries with backoff — and if MusicBrainz is unreachable it still saves the Deezer results and records a warning (never loses a song's enrichment because one source was down). Unmatched songs are left untouched in their tags.
+
+### How to use
+- **Web UI:** use the **Enrich metadata** card (choose Deezer and/or MusicBrainz, cover art, overwrite/skip-matched options) and click **Enrich library**. Live progress, current song/step, match counters, and a **Cancel** button are shown. Each track in the library also has a small hover button to enrich just that song.
+- **HTTP API** (background jobs with 1 sequential worker):
+
+  | Method & Path | Description |
+  | --- | --- |
+  | `POST /api/v1/enrich` | Start a bulk/job enrichment. Body (all optional): `song_ids` (defaults to all songs), `sources` (`["deezer", "musicbrainz"]`), `overwrite` (`false`), `fetch_artwork` (`true`), `only_unenriched` (`true`, skips songs already marked `matched`), `min_score` (default `0.65`). Returns `201` job object. |
+  | `GET /api/v1/enrich` | List recent enrichment jobs (`{count, active, jobs}`). |
+  | `GET /api/v1/enrich/<job_id>` | Get one job's live progress and recent results. |
+  | `POST /api/v1/enrich/<job_id>/cancel` | Cancel a queued/running job. |
+  | `POST /api/v1/enrich/cancel-all` | Cancel all queued and running enrichment jobs (`{cancelled: N}`). |
+  | `POST /api/v1/songs/<song_id>/enrich` | Enqueue enrichment for one song (`only_unenriched` is ignored for explicit song IDs). |
+
+- **Environment variables:**
+  - `MUSICBRAINZ_USER_AGENT` — override User-Agent sent to MusicBrainz/Cover Art Archive (MusicBrainz asks for `AppName/Version (contact info)`; set your contact email/URL for large runs).
+  - `ENRICH_MIN_SCORE` — minimum match confidence threshold (`0.1`–`1.0`, default `0.65`).
+
+## Metadata, playlists & building an external player app
+
+BragiSrv stores rich metadata on the share itself (no SQLite-over-NFS locking issues) in versioned, open JSON documents:
+
+- **Songs:** `<audio filename>.json` next to each audio file (`Song.mp3.json`) — includes musical tags (artists list, album, genres, user tags, BPM, key, ISRC, external IDs, credits), plain & synced lyrics structure, technical audio info (duration, bitrate, sample rate, channels, codec), cover art flags, trim/playback hints, full YouTube source info (channel, original title, upload date, description, tags), and library state (rating, favorite, play count, timestamps, notes), plus a custom `extra` bag. Unknown/custom keys are always preserved.
+- **Existing MP3s on your share:** on first scan BragiSrv imports their embedded ID3 tags (via `mutagen`) and writes sidecars. Edits via the API also update the MP3's ID3 tags.
+- **Playlists (many-to-many):** stored in `.bragisrv/playlists/<id>.json`. Playlists reference songs by immutable `song_id` with per-playlist `position`/`added_at`/`extra`, so one song can be in many playlists at different positions. Renaming an audio file on the share keeps its `song_id` (and therefore playlist memberships) intact.
+- **Aggregate snapshot:** `bragi-catalog.json` at the share root is an atomically rewritten, single-read snapshot of all songs and playlists.
+- **HTTP API (`/api/v1`):** exposes the exact same documents over HTTP (plus `audio.stream_url` and `artwork.url`), with Range-enabled audio streaming for seeking, artwork endpoint, atomic `/played` counter, filtering/search, and full playlist CRUD/reorder endpoints.
+
+See **[`METADATA_FORMAT.md`](METADATA_FORMAT.md)** for the full field-by-field reference, Python/TypeScript integration examples, and an optional SQLite junction-table mapping for local apps.
+
+## Running tests
+
+Tests mock yt-dlp and use temporary directories, so they don't hit YouTube or require ffmpeg:
+
+```bash
+pip install -r requirements-dev.txt
+pytest
+```

@@ -1,0 +1,154 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://bragisrv.local/schemas/song.schema.json",
+  "title": "BragiSrv Song Metadata",
+  "type": "object",
+  "additionalProperties": true,
+  "required": [
+    "schema_version", "kind", "id", "title", "artist", "artists", "album", "album_artist",
+    "track_number", "disc_number", "genres", "tags", "mood", "year", "release_date", "bpm",
+    "musical_key", "language", "isrc", "external_ids", "credits", "lyrics", "audio",
+    "artwork", "playback", "source", "library", "extra"
+  ],
+  "properties": {
+    "schema_version": { "type": "integer", "minimum": 1 },
+    "kind": { "const": "song" },
+    "id": { "type": "string", "minLength": 1, "description": "Immutable song ID (UUID). Referenced by playlists." },
+    "title": { "type": "string", "minLength": 1 },
+    "artist": { "type": ["string", "null"], "description": "Display artist string (all credited artists)." },
+    "artists": { "type": "array", "items": { "type": "string" }, "description": "Individual credited artists." },
+    "album": { "type": ["string", "null"] },
+    "album_artist": { "type": ["string", "null"] },
+    "track_number": { "type": ["integer", "null"], "minimum": 0 },
+    "disc_number": { "type": ["integer", "null"], "minimum": 0 },
+    "genres": { "type": "array", "items": { "type": "string" } },
+    "tags": { "type": "array", "items": { "type": "string" }, "description": "User/library tags." },
+    "mood": { "type": "array", "items": { "type": "string" } },
+    "year": { "type": ["integer", "null"] },
+    "release_date": { "type": ["string", "null"], "description": "ISO YYYY-MM-DD or YYYY." },
+    "bpm": { "type": ["number", "null"] },
+    "musical_key": { "type": ["string", "null"] },
+    "language": { "type": ["string", "null"] },
+    "isrc": { "type": ["string", "null"] },
+    "external_ids": {
+      "type": "object",
+      "additionalProperties": true,
+      "description": "External service IDs, e.g. musicbrainz_recording, musicbrainz_release, spotify."
+    },
+    "credits": {
+      "type": "object",
+      "additionalProperties": true,
+      "description": "Role -> credit(s), e.g. composer, lyricist, producer, mixer."
+    },
+    "lyrics": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["plain", "synced"],
+      "properties": {
+        "plain": { "type": ["string", "null"] },
+        "synced": {
+          "type": ["array", "null"],
+          "items": {
+            "type": "object",
+            "additionalProperties": true,
+            "required": ["time_ms", "text"],
+            "properties": {
+              "time_ms": { "type": "integer", "minimum": 0 },
+              "text": { "type": "string" }
+            }
+          }
+        }
+      }
+    },
+    "audio": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "path", "filename", "container", "codec", "duration", "bitrate", "sample_rate",
+        "channels", "size_bytes", "lossless", "mtime", "replaygain_track_gain_db"
+      ],
+      "properties": {
+        "path": { "type": "string", "description": "POSIX path relative to the music share root (MUSIC_DIR)." },
+        "filename": { "type": "string" },
+        "container": { "type": "string" },
+        "codec": { "type": "string" },
+        "duration": { "type": ["number", "null"], "description": "Duration in seconds." },
+        "bitrate": { "type": ["integer", "null"], "description": "Bitrate in bits per second." },
+        "sample_rate": { "type": ["integer", "null"], "description": "Sample rate in Hz." },
+        "channels": { "type": ["integer", "null"] },
+        "size_bytes": { "type": "integer", "minimum": 0 },
+        "lossless": { "type": "boolean" },
+        "mtime": { "type": "number", "description": "Audio file modification time (Unix epoch seconds)." },
+        "replaygain_track_gain_db": { "type": ["number", "null"] },
+        "stream_url": { "type": "string", "description": "Present in HTTP API responses: relative URL to stream audio (supports Range requests)." }
+      }
+    },
+    "artwork": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["embedded", "mime_type", "path"],
+      "properties": {
+        "embedded": { "type": "boolean", "description": "Cover art is embedded inside the audio file." },
+        "mime_type": { "type": ["string", "null"] },
+        "path": { "type": ["string", "null"], "description": "Optional cover image path relative to share root." },
+        "url": { "type": ["string", "null"], "description": "Present in HTTP API responses: URL to fetch cover art." }
+      }
+    },
+    "playback": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["trim_start_ms", "trim_end_ms"],
+      "properties": {
+        "trim_start_ms": { "type": "integer", "minimum": 0, "description": "Start playback at this offset (skip silence/intro)." },
+        "trim_end_ms": { "type": ["integer", "null"], "minimum": 0, "description": "Stop playback at this offset (null = end of track)." }
+      }
+    },
+    "source": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "provider", "id", "url", "title", "channel", "channel_id", "channel_url",
+        "upload_date", "duration", "description", "thumbnail_url", "tags", "categories"
+      ],
+      "properties": {
+        "provider": { "type": ["string", "null"], "description": "e.g. 'youtube', or null for scanned local files." },
+        "id": { "type": ["string", "null"], "description": "Provider video ID (YouTube video ID)." },
+        "url": { "type": ["string", "null"] },
+        "title": { "type": ["string", "null"], "description": "Original source title (unmodified YouTube title)." },
+        "channel": { "type": ["string", "null"] },
+        "channel_id": { "type": ["string", "null"] },
+        "channel_url": { "type": ["string", "null"] },
+        "upload_date": { "type": ["string", "null"], "description": "YYYY-MM-DD" },
+        "duration": { "type": ["number", "null"] },
+        "description": { "type": ["string", "null"] },
+        "thumbnail_url": { "type": ["string", "null"] },
+        "tags": { "type": "array", "items": { "type": "string" }, "description": "Source tags (YouTube tags), distinct from user tags." },
+        "categories": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "library": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "date_added", "rating", "favorite", "matched", "matched_at", "match_sources", "play_count", "skip_count", "last_played_at", "notes"
+      ],
+      "properties": {
+        "date_added": { "type": "string", "description": "ISO-8601 UTC timestamp." },
+        "rating": { "type": ["integer", "null"], "minimum": 1, "maximum": 5 },
+        "favorite": { "type": "boolean" },
+        "matched": { "type": "boolean", "description": "True when song metadata has been matched by online metadata enrichment (MusicBrainz/Deezer). Also written to MP3 TXXX:BRAGI_MATCH." },
+        "matched_at": { "type": ["string", "null"], "description": "ISO-8601 UTC timestamp when the song was matched." },
+        "match_sources": { "type": "array", "items": { "type": "string" }, "description": "Metadata sources that matched this song, e.g. ['deezer', 'musicbrainz']." },
+        "play_count": { "type": "integer", "minimum": 0 },
+        "skip_count": { "type": "integer", "minimum": 0 },
+        "last_played_at": { "type": ["string", "null"], "description": "ISO-8601 UTC timestamp." },
+        "notes": { "type": ["string", "null"] }
+      }
+    },
+    "extra": {
+      "type": "object",
+      "additionalProperties": true,
+      "description": "Open bag for custom app-specific metadata. Preserved verbatim by BragiSrv."
+    }
+  }
+}

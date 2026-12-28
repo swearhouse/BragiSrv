@@ -1,0 +1,10 @@
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+music/
+local-music/
+tools/
+cookies.txt
+.env

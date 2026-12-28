@@ -1,0 +1,32 @@
+services:
+  bragisrv:
+    build: .
+    container_name: bragisrv
+    restart: unless-stopped
+    ports:
+      - "${PORT:-8080}:8080"
+    environment:
+      MUSIC_DIR: /music
+      # MAX_CONCURRENT_DOWNLOADS: "2"
+      # AUDIO_QUALITY: "320"
+      # YTDLP_COOKIES_FILE: /config/cookies.txt
+    volumes:
+      # Host directory where the NFS share is mounted (set NFS_MOUNT_PATH in .env or shell).
+      - "${NFS_MOUNT_PATH:-/mnt/music}:/music"
+      # Optional: mount a Netscape cookies.txt read-only to bypass YouTube bot checks.
+      # - "./cookies.txt:/config/cookies.txt:ro"
+    # If your NFS export uses root_squash, uncomment and set a UID:GID that can write to it:
+    # user: "1000:1000"
+
+# Alternative: let Docker mount the NFS export directly (no host mount needed).
+# Comment out the "${NFS_MOUNT_PATH...}" line above and uncomment this block:
+#
+# volumes:
+#   nfs_music:
+#     driver: local
+#     driver_opts:
+#       type: nfs
+#       o: "addr=192.168.1.50,rw,nfsvers=4"
+#       device: ":/volume1/music"
+#
+# Then reference "nfs_music:/music" in the service's volumes list.

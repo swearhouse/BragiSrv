@@ -1,0 +1,56 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://bragisrv.local/schemas/playlist.schema.json",
+  "title": "BragiSrv Playlist",
+  "type": "object",
+  "additionalProperties": true,
+  "required": [
+    "schema_version", "kind", "id", "name", "description", "tags", "cover_art",
+    "smart", "created_at", "updated_at", "tracks", "extra"
+  ],
+  "properties": {
+    "schema_version": { "type": "integer", "minimum": 1 },
+    "kind": { "const": "playlist" },
+    "id": { "type": "string", "minLength": 1 },
+    "name": { "type": "string", "minLength": 1 },
+    "description": { "type": ["string", "null"] },
+    "tags": { "type": "array", "items": { "type": "string" } },
+    "cover_art": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["song_id", "path", "url"],
+      "properties": {
+        "song_id": { "type": ["string", "null"], "description": "Use this song's artwork as playlist cover." },
+        "path": { "type": ["string", "null"], "description": "Cover image path relative to share root." },
+        "url": { "type": ["string", "null"] }
+      }
+    },
+    "smart": {
+      "type": ["object", "null"],
+      "description": "Reserved for smart/dynamic playlist rules (null for manual playlists)."
+    },
+    "created_at": { "type": "string", "description": "ISO-8601 UTC timestamp." },
+    "updated_at": { "type": "string", "description": "ISO-8601 UTC timestamp." },
+    "tracks": {
+      "type": "array",
+      "description": "Ordered list of track entries. Array order is authoritative; position mirrors array index.",
+      "items": {
+        "type": "object",
+        "additionalProperties": true,
+        "required": ["song_id", "position", "added_at", "notes", "extra"],
+        "properties": {
+          "song_id": { "type": "string", "minLength": 1, "description": "References SongMetadata.id. Many-to-many: one song may appear in many playlists." },
+          "position": { "type": "integer", "minimum": 0 },
+          "added_at": { "type": "string", "description": "ISO-8601 UTC timestamp when added to this playlist." },
+          "notes": { "type": ["string", "null"] },
+          "extra": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "Per-playlist-entry metadata (e.g. playlist-specific volume/cue tweaks)."
+          }
+        }
+      }
+    },
+    "extra": { "type": "object", "additionalProperties": true }
+  }
+}

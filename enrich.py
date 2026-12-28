@@ -1,0 +1,1284 @@
+"""Online metadata enrichment via Deezer and MusicBrainz.
+
+Combines two free sources without requiring API keys:
+- Deezer public API (https://api.deezer.com): ISRC, album link, track/disc numbers,
+  release date, BPM, cover art (1000x1000), artist IDs.
+- MusicBrainz WS2 (https://musicbrainz.org/ws/2): canonical recording metadata,
+  MusicBrainz IDs, genres, release info (strict ~1 request/sec rate limit).
+
+Results are written through LibraryStore so sidecars, ID3 tags, embedded cover art,
+and bragi-catalog.json stay in sync.
+"""
+
+from __future__ import annotations
+
+import difflib
+import json
+import os
+import queue
+import re
+import ssl
+import threading
+import time
+import unicodedata
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable
+
+from library import LibraryNotFoundError, LibraryStore
+from metadata import normalize_upload_date, utc_now_iso, year_from_date
+
+DEEZER_BASE = "https://api.deezer.com"
+MUSICBRAINZ_BASE = "https://musicbrainz.org/ws/2"
+DEFAULT_MB_USER_AGENT = "BragiSrv/1.0 (https://bragisrv.local; contact@bragisrv.local)"
+SUPPORTED_ENRICH_SOURCES = ("deezer", "musicbrainz")
+MAX_HISTORY_ENRICH_JOBS = 100
+MAX_COVER_BYTES = 15 * 1024 * 1024
+
+ID3_SYNC_KEYS = {
+    "title", "artist", "artists", "album", "album_artist", "track_number", "disc_number",
+    "genres", "release_date", "year", "bpm", "musical_key", "language", "isrc", "lyrics",
+}
+
+VERSION_FLAG_TOKENS = {"live", "karaoke", "remix", "tribute", "nightcore", "instrumental"}
+TRAILER_NOISE_RE = re.compile(
+    r"[\(\[](?:[^\)\]]*?\b(?:official|music video|video|audio|lyrics?|visualizer|4k|hd|m/v|hq|vertical)\b[^\)\]]*?)[\)\]]",
+    re.IGNORECASE,
+)
+LUCENE_SPECIAL_RE = re.compile(r'([+\-&|!(){}\[\]^"~*?:\\/])')
+
+
+class HttpRequestError(Exception):
+    def __init__(self, message: str, status: int | None = None, retry_after: str | None = None) -> None:
+        super().__init__(message)
+        self.status = status
+        self.retry_after = retry_after
+
+
+class _EnrichCancelled(Exception):
+    pass
+
+
+class EnrichConflictError(Exception):
+    """Raised when submitting an enrichment job that would duplicate an active one."""
+
+
+def _build_ssl_context() -> ssl.SSLContext:
+    # Prefer certifi's Mozilla CA bundle: Python on Windows with OpenSSL can fail
+    # chain verification on some CDNs when intermediates are missing locally.
+    try:
+        import certifi
+
+        return ssl.create_default_context(cafile=certifi.where())
+    except Exception:
+        return ssl.create_default_context()
+
+
+_SSL_CONTEXT = _build_ssl_context()
+
+
+def default_http_get(
+    url: str,
+    headers: dict[str, str],
+    timeout: float,
+) -> tuple[int, bytes, dict[str, str]]:
+    """Default HTTP GET transport (stdlib). Raises HttpRequestError on failure."""
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout, context=_SSL_CONTEXT) as resp:
+            body = resp.read(MAX_COVER_BYTES + 1024)
+            return resp.status, body, {k: v for k, v in resp.headers.items()}
+    except urllib.error.HTTPError as e:
+        retry_after = e.headers.get("Retry-After") if e.headers else None
+        try:
+            e.close()
+        except Exception:
+            pass
+        raise HttpRequestError(f"HTTP {e.code}", status=e.code, retry_after=retry_after) from e
+    except (urllib.error.URLError, TimeoutError, OSError) as e:
+        raise HttpRequestError(f"Connection error: {e}", status=None) from e
+
+
+class RateLimiter:
+    """Thread-safe minimum-interval rate limiter with cancellable waiting."""
+
+    def __init__(self, min_interval: float) -> None:
+        self.min_interval = max(0.0, float(min_interval))
+        self._lock = threading.Lock()
+        self._last = 0.0
+
+    def wait(self, cancel_event: threading.Event | None = None) -> bool:
+        with self._lock:
+            while True:
+                now = time.monotonic()
+                remaining = self.min_interval - (now - self._last)
+                if remaining <= 0:
+                    if cancel_event is not None and cancel_event.is_set():
+                        return False
+                    self._last = now
+                    return True
+                if cancel_event is not None:
+                    if cancel_event.wait(min(remaining, 0.1)):
+                        return False
+                else:
+                    time.sleep(min(remaining, 0.2))
+
+
+# ------------------------------------------------------------ text matching
+
+
+def _normalize_text(s: str | None) -> str:
+    if not s:
+        return ""
+    s = unicodedata.normalize("NFKD", str(s).lower())
+    s = "".join(ch for ch in s if not unicodedata.combining(ch))
+    s = re.sub(r"[^a-z0-9]+", " ", s)
+    return s.strip()
+
+
+def clean_query_title(title: str | None) -> str:
+    if not title:
+        return ""
+    cleaned = str(title)
+    for _ in range(3):
+        updated = TRAILER_NOISE_RE.sub("", cleaned).strip()
+        if updated == cleaned or not updated:
+            break
+        cleaned = updated
+    return cleaned
+
+
+def _has_version_flag(s: str) -> bool:
+    norm = f" {_normalize_text(s)} "
+    if any(f" {tok} " in norm for tok in VERSION_FLAG_TOKENS):
+        return True
+    return (" sped up " in norm) or (" speed up " in norm) or (" slowed " in norm)
+
+
+def text_similarity(a: str | None, b: str | None) -> float:
+    """Similarity in 0..1 tolerant of diacritics, punctuation, and version-suffix noise."""
+    na, nb = _normalize_text(a), _normalize_text(b)
+    if not na or not nb:
+        return 0.0
+    if na == nb:
+        base = 1.0
+    else:
+        seq = difflib.SequenceMatcher(None, na, nb).ratio()
+        ta, tb = set(na.split()), set(nb.split())
+        union = len(ta | tb)
+        inter = len(ta & tb)
+        jaccard = inter / union if union else 0.0
+        containment = inter / min(len(ta), len(tb)) if ta and tb else 0.0
+        base = max(seq, 0.7 * containment + 0.3 * jaccard)
+
+    # Penalize matching a live/remix/karaoke/sped-up recording against a normal track.
+    if _has_version_flag(str(a)) != _has_version_flag(str(b)):
+        base *= 0.5
+    return max(0.0, min(1.0, base))
+
+
+def duration_similarity(cand_sec: float | None, expected_sec: float | None) -> float:
+    if cand_sec is None or expected_sec is None or cand_sec <= 0 or expected_sec <= 0:
+        return 0.75  # neutral when duration is unknown
+    diff = abs(float(cand_sec) - float(expected_sec))
+    if diff <= 3.0:
+        return 1.0
+    if diff <= 8.0:
+        return 1.0 - (diff - 3.0) / 5.0 * 0.4
+    if diff <= 20.0:
+        return max(0.0, 0.6 - (diff - 8.0) / 12.0 * 0.5)
+    return 0.0
+
+
+def score_candidate(
+    query_title: str,
+    query_artist: str | None,
+    expected_duration: float | None,
+    cand_title: str | None,
+    cand_artists: list[str] | None,
+    cand_duration: float | None,
+) -> tuple[float, dict[str, float]]:
+    q_clean = clean_query_title(query_title)
+    title_s = max(
+        text_similarity(query_title, cand_title),
+        text_similarity(q_clean, cand_title),
+    )
+    cand_artist_list = [a for a in (cand_artists or []) if a]
+    if not query_artist or query_artist.lower() in ("unknown", "unknown artist"):
+        artist_s = 0.8
+    else:
+        joined = ", ".join(cand_artist_list)
+        artist_s = max(
+            [text_similarity(query_artist, joined)] + [text_similarity(query_artist, a) for a in cand_artist_list]
+        )
+    dur_s = duration_similarity(cand_duration, expected_duration)
+    total = 0.55 * title_s + 0.30 * artist_s + 0.15 * dur_s
+    parts = {"title": round(title_s, 3), "artist": round(artist_s, 3), "duration": round(dur_s, 3)}
+    return round(total, 4), parts
+
+
+def _lucene_escape(text: str) -> str:
+    return LUCENE_SPECIAL_RE.sub(r"\\\1", text)
+
+
+def _artist_credit_parts(credit: Any) -> tuple[str | None, list[str], list[str]]:
+    """Parse MusicBrainz artist-credit into (display_string, canonical_artists, artist_mbids)."""
+    if not isinstance(credit, list) or not credit:
+        return None, [], []
+    display_parts: list[str] = []
+    artists: list[str] = []
+    mbids: list[str] = []
+    for entry in credit:
+        if not isinstance(entry, dict):
+            continue
+        name = str(entry.get("name") or "").strip()
+        artist_obj = entry.get("artist") or {}
+        canonical = str(artist_obj.get("name") or name).strip()
+        mbid = artist_obj.get("id")
+        joinphrase = str(entry.get("joinphrase") or "")
+        if name:
+            display_parts.append(name + joinphrase)
+        if canonical and canonical not in artists:
+            artists.append(canonical)
+        if isinstance(mbid, str) and mbid and mbid not in mbids:
+            mbids.append(mbid)
+    display = "".join(display_parts).strip(" ,&") or (", ".join(artists) if artists else None)
+    if not display and artists:
+        display = ", ".join(artists)
+    return display, artists, mbids
+
+
+# ------------------------------------------------------------- job model
+
+
+@dataclass
+class EnrichJob:
+    id: str
+    song_ids: list[str]
+    overwrite: bool
+    fetch_artwork: bool
+    sources: list[str]
+    min_score: float
+    only_unenriched: bool = True
+    is_bulk: bool = False
+    status: str = "queued"
+    processed: int = 0
+    current_song_id: str | None = None
+    current_title: str | None = None
+    current_step: str = ""
+    matched_count: int = 0
+    unmatched_count: int = 0
+    skipped_count: int = 0
+    error_count: int = 0
+    results: list[dict[str, Any]] = field(default_factory=list)
+    error: str | None = None
+    created_at: float = field(default_factory=time.time)
+    started_at: float | None = None
+    finished_at: float | None = None
+    cancel_event: threading.Event = field(default_factory=threading.Event, repr=False, compare=False)
+
+    def add_result(self, entry: dict[str, Any]) -> None:
+        self.results.append(entry)
+        if len(self.results) > 100:
+            self.results = self.results[-100:]
+
+    def to_dict(self) -> dict[str, Any]:
+        total = len(self.song_ids)
+        pct = round(self.processed / total * 100.0, 1) if total else (100.0 if self.status != "queued" else 0.0)
+        return {
+            "id": self.id,
+            "status": self.status,
+            "total": total,
+            "processed": self.processed,
+            "progress": pct,
+            "current_song_id": self.current_song_id,
+            "current_title": self.current_title,
+            "current_step": self.current_step,
+            "matched_count": self.matched_count,
+            "unmatched_count": self.unmatched_count,
+            "skipped_count": self.skipped_count,
+            "error_count": self.error_count,
+            "only_unenriched": self.only_unenriched,
+            "results": list(self.results[-20:]),
+            "overwrite": self.overwrite,
+            "fetch_artwork": self.fetch_artwork,
+            "sources": list(self.sources),
+            "error": self.error,
+            "created_at": self.created_at,
+            "started_at": self.started_at,
+            "finished_at": self.finished_at,
+        }
+
+
+# ------------------------------------------------------------- enricher
+
+
+class MetadataEnricher:
+    """Runs MusicBrainz + Deezer lookups sequentially on a background worker thread."""
+
+    def __init__(
+        self,
+        store: LibraryStore,
+        http_get: Callable[[str, dict[str, str], float], tuple[int, bytes, dict[str, str]]] | None = None,
+        mb_user_agent: str | None = None,
+        mb_min_interval: float = 1.2,
+        dz_min_interval: float = 0.35,
+        request_timeout: float = 20.0,
+        backoff_seconds: tuple[float, ...] = (4.0, 8.0, 15.0),
+        default_min_score: float | None = None,
+        start_worker: bool = True,
+    ) -> None:
+        self.store = store
+        self.http_get = http_get or default_http_get
+        self.mb_user_agent = mb_user_agent or os.environ.get("MUSICBRAINZ_USER_AGENT") or DEFAULT_MB_USER_AGENT
+        self.mb_limiter = RateLimiter(mb_min_interval)
+        self.dz_limiter = RateLimiter(dz_min_interval)
+        self.request_timeout = request_timeout
+        self.backoff_seconds = backoff_seconds
+
+        if default_min_score is None:
+            try:
+                default_min_score = float(os.environ.get("ENRICH_MIN_SCORE", "0.65"))
+            except ValueError:
+                default_min_score = 0.65
+        self.default_min_score = max(0.3, min(1.0, default_min_score))
+
+        self._jobs: dict[str, EnrichJob] = {}
+        self._queue: queue.Queue[str] = queue.Queue()
+        self._lock = threading.RLock()
+        self._workers: list[threading.Thread] = []
+
+        if start_worker:
+            t = threading.Thread(target=self._worker_loop, name="bragi-enrich-worker", daemon=True)
+            t.start()
+            self._workers.append(t)
+
+    # ------------------------------------------------------------ job API
+
+    def submit(
+        self,
+        song_ids: list[str] | None = None,
+        overwrite: bool = False,
+        fetch_artwork: bool = True,
+        sources: list[str] | None = None,
+        only_unenriched: bool = True,
+        min_score: float | None = None,
+    ) -> dict[str, Any]:
+        import uuid
+
+        src = list(sources) if sources is not None else list(SUPPORTED_ENRICH_SOURCES)
+        if not src or any(s not in SUPPORTED_ENRICH_SOURCES for s in src):
+            raise ValueError(f"'sources' must be a non-empty subset of {list(SUPPORTED_ENRICH_SOURCES)}.")
+        # De-duplicate preserving order
+        src = list(dict.fromkeys(src))
+
+        score_min = self.default_min_score if min_score is None else float(min_score)
+        if not (0.1 <= score_min <= 1.0):
+            raise ValueError("'min_score' must be between 0.1 and 1.0.")
+
+        is_bulk = song_ids is None
+        with self._lock:
+            active_jobs = [j for j in self._jobs.values() if j.status in ("queued", "running")]
+            active_ids: set[str] = {sid for j in active_jobs for sid in j.song_ids}
+            active_bulk = any(j.is_bulk for j in active_jobs)
+
+        if is_bulk and active_bulk:
+            raise EnrichConflictError("An enrichment job is already queued or running. Cancel it before starting another.")
+
+        if song_ids is not None:
+            if not isinstance(song_ids, list) or not song_ids or not all(isinstance(s, str) and s for s in song_ids):
+                raise ValueError("'song_ids' must be a non-empty list of song ID strings (or omitted for all songs).")
+            resolved: list[str] = []
+            missing: list[str] = []
+            for sid in song_ids:
+                if sid in resolved:
+                    continue
+                try:
+                    self.store.get_song(sid)
+                    resolved.append(sid)
+                except LibraryNotFoundError:
+                    missing.append(sid)
+            if missing:
+                raise ValueError(f"Unknown song_id(s): {', '.join(missing[:5])}")
+            target_ids = [sid for sid in resolved if sid not in active_ids]
+            if not target_ids:
+                raise EnrichConflictError("Those song(s) are already queued or being enriched.")
+        else:
+            all_songs, _ = self.store.list_songs(limit=None, offset=0)
+            if only_unenriched:
+                all_songs = [
+                    s for s in all_songs
+                    if (s.get("extra") or {}).get("enrichment", {}).get("status") != "matched"
+                ]
+            target_ids = [s["id"] for s in all_songs]
+
+        job = EnrichJob(
+            id=uuid.uuid4().hex[:12],
+            song_ids=target_ids,
+            overwrite=bool(overwrite),
+            fetch_artwork=bool(fetch_artwork),
+            sources=src,
+            min_score=score_min,
+            only_unenriched=bool(only_unenriched) if is_bulk else False,
+            is_bulk=is_bulk,
+        )
+        with self._lock:
+            # Re-check conflicts under lock before committing.
+            still_active_bulk = any(j.status in ("queued", "running") and j.is_bulk for j in self._jobs.values())
+            if is_bulk and still_active_bulk:
+                raise EnrichConflictError("An enrichment job is already queued or running.")
+            self._prune_history_locked()
+            self._jobs[job.id] = job
+            result = job.to_dict()
+        self._queue.put(job.id)
+        return result
+
+    def active_song_ids(self) -> list[str]:
+        with self._lock:
+            ids: set[str] = set()
+            for job in self._jobs.values():
+                if job.status in ("queued", "running"):
+                    ids.update(job.song_ids)
+            return sorted(ids)
+
+    def list_jobs(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [j.to_dict() for j in reversed(list(self._jobs.values()))]
+
+    def get_job(self, job_id: str) -> dict[str, Any]:
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None:
+                raise LibraryNotFoundError(f"Enrichment job not found: {job_id}")
+            return job.to_dict()
+
+    def cancel(self, job_id: str) -> bool:
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None or job.status not in ("queued", "running"):
+                return False
+            job.cancel_event.set()
+            if job.status == "queued":
+                job.status = "cancelled"
+                job.finished_at = time.time()
+            return True
+
+    def cancel_all(self) -> int:
+        """Cancel every queued or running enrichment job. Returns how many were cancelled."""
+        with self._lock:
+            count = 0
+            for job in self._jobs.values():
+                if job.status in ("queued", "running"):
+                    job.cancel_event.set()
+                    if job.status == "queued":
+                        job.status = "cancelled"
+                        job.finished_at = time.time()
+                    count += 1
+            return count
+
+    def _prune_history_locked(self) -> None:
+        if len(self._jobs) <= MAX_HISTORY_ENRICH_JOBS:
+            return
+        removable = [jid for jid, j in self._jobs.items() if j.status in ("completed", "cancelled", "error")]
+        excess = len(self._jobs) - MAX_HISTORY_ENRICH_JOBS
+        for jid in removable[: max(0, excess)]:
+            del self._jobs[jid]
+
+    # ------------------------------------------------------------ worker
+
+    def _worker_loop(self) -> None:
+        while True:
+            job_id = self._queue.get()
+            try:
+                with self._lock:
+                    job = self._jobs.get(job_id)
+                    if job is None or job.status == "cancelled" or job.cancel_event.is_set():
+                        continue
+                    job.status = "running"
+                    job.started_at = time.time()
+
+                self._run_job(job)
+            except Exception as exc:
+                with self._lock:
+                    job = self._jobs.get(job_id)
+                    if job is not None and job.status not in ("completed", "cancelled", "error"):
+                        job.status = "error"
+                        job.error = str(exc)
+                        job.finished_at = time.time()
+            finally:
+                self._queue.task_done()
+
+    def _run_job(self, job: EnrichJob) -> None:
+        try:
+            for idx, sid in enumerate(list(job.song_ids)):
+                if job.cancel_event.is_set():
+                    break
+                with self._lock:
+                    song = self.store.get_song(sid)
+                    # Re-check at runtime: an earlier job may have already enriched this song.
+                    already_matched = (song.get("extra") or {}).get("enrichment", {}).get("status") == "matched"
+                    if job.only_unenriched and already_matched and not job.overwrite:
+                        job.skipped_count += 1
+                        job.processed += 1
+                        continue
+
+                    job.current_song_id = sid
+                    job.current_step = "Loading song…"
+                    job.current_title = song.get("title") or song.get("audio", {}).get("filename")
+
+                try:
+                    def on_step(msg: str, _sid=sid) -> None:
+                        if job.cancel_event.is_set():
+                            raise _EnrichCancelled()
+                        with self._lock:
+                            job.current_step = msg
+
+                    outcome = self.enrich_song(
+                        song,
+                        overwrite=job.overwrite,
+                        fetch_artwork=job.fetch_artwork,
+                        sources=job.sources,
+                        min_score=job.min_score,
+                        on_step=on_step,
+                        cancel_event=job.cancel_event,
+                    )
+                    with self._lock:
+                        if outcome["status"] == "matched":
+                            job.matched_count += 1
+                        else:
+                            job.unmatched_count += 1
+                        job.add_result({
+                            "song_id": sid,
+                            "title": outcome.get("title") or song.get("title"),
+                            "status": outcome["status"],
+                            "score": outcome.get("score"),
+                            "sources": outcome.get("sources", []),
+                            "error": outcome.get("error"),
+                        })
+                        job.processed += 1
+                        should_flush = (idx + 1) % 20 == 0
+                except _EnrichCancelled:
+                    break
+                except Exception as exc:
+                    with self._lock:
+                        job.error_count += 1
+                        job.processed += 1
+                        job.add_result({
+                            "song_id": sid,
+                            "title": song.get("title"),
+                            "status": "error",
+                            "sources": [],
+                            "error": str(exc),
+                        })
+                        should_flush = False
+
+                if should_flush:
+                    self.store.refresh_catalog()
+
+            with self._lock:
+                if job.cancel_event.is_set():
+                    job.status = "cancelled"
+                else:
+                    job.status = "completed"
+                    job.current_step = "Done"
+                job.current_song_id = None
+                job.finished_at = time.time()
+        finally:
+            # Always persist a fresh catalog so enriched tracks are immediately visible on disk.
+            try:
+                self.store.refresh_catalog()
+            except Exception:
+                pass
+
+    # ------------------------------------------------------------ per-song
+
+    def enrich_song(
+        self,
+        song: dict[str, Any],
+        overwrite: bool = False,
+        fetch_artwork: bool = True,
+        sources: list[str] | None = None,
+        min_score: float | None = None,
+        on_step: Callable[[str], None] | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> dict[str, Any]:
+        src = sources or list(SUPPORTED_ENRICH_SOURCES)
+        score_min = self.default_min_score if min_score is None else min_score
+        sid = song["id"]
+
+        title = str(song.get("title") or Path(song.get("audio", {}).get("filename", "")).stem)
+        artist = song.get("artist") or None
+        expected_duration = song.get("audio", {}).get("duration") or (song.get("source") or {}).get("duration")
+        try:
+            expected_duration = float(expected_duration) if expected_duration is not None else None
+        except (TypeError, ValueError):
+            expected_duration = None
+
+        warnings: list[str] = []
+        dz_info: dict[str, Any] | None = None
+        dz_score: float | None = None
+        dz_parts: dict[str, float] | None = None
+        mb_info: dict[str, Any] | None = None
+        mb_score: float | None = None
+        mb_parts: dict[str, float] | None = None
+
+        if "deezer" in src:
+            if on_step:
+                on_step("Searching Deezer…")
+            try:
+                dz_found = self._lookup_deezer(title, artist, expected_duration, score_min, song, cancel_event)
+                if dz_found:
+                    dz_info, dz_score, dz_parts = dz_found
+            except _EnrichCancelled:
+                raise
+            except Exception as exc:
+                warnings.append(f"Deezer lookup failed: {exc}")
+
+        isrc = (dz_info.get("isrc") if dz_info else None) or song.get("isrc")
+
+        if "musicbrainz" in src:
+            try:
+                if isrc:
+                    if on_step:
+                        on_step(f"Looking up ISRC {isrc} on MusicBrainz…")
+                    mb_isrc_found = self._lookup_mb_by_isrc(
+                        str(isrc), title, artist, expected_duration, score_min, song, cancel_event
+                    )
+                    if mb_isrc_found:
+                        mb_info, mb_score, mb_parts = mb_isrc_found
+
+                if mb_info is None:
+                    if on_step:
+                        on_step("Searching MusicBrainz by title & artist…")
+                    mb_found = self._search_musicbrainz(title, artist, expected_duration, score_min, song, cancel_event)
+                    if mb_found:
+                        mb_info, mb_score, mb_parts = mb_found
+            except _EnrichCancelled:
+                raise
+            except Exception as exc:
+                warnings.append(f"MusicBrainz lookup failed: {exc}")
+
+        sources_used: list[str] = []
+        if dz_info is not None:
+            sources_used.append("deezer")
+        if mb_info is not None:
+            sources_used.append("musicbrainz")
+
+        if not sources_used:
+            provenance = {
+                "status": "no_match",
+                "sources": [],
+                "checked_at": utc_now_iso(),
+            }
+            if warnings:
+                provenance["warnings"] = warnings
+            try:
+                self.store.apply_enrichment(sid, {}, provenance=provenance, refresh_catalog=False)
+            except Exception:
+                pass
+            return {"status": "unmatched", "title": title, "sources": [], "score": None, "error": "; ".join(warnings) or None}
+
+        best_score = max([s for s in (dz_score, mb_score) if s is not None] or [0.0])
+        patch, cover_url = self._build_patch(song, dz_info, mb_info, overwrite)
+
+        # Download & embed album art.
+        cover_art: tuple[bytes, str] | None = None
+        current_art_embedded = bool((song.get("artwork") or {}).get("embedded"))
+        if fetch_artwork and cover_url and (overwrite or not current_art_embedded):
+            if on_step:
+                on_step("Downloading & embedding cover art…")
+            cover_art = self._fetch_image(cover_url, on_step, cancel_event)
+
+        if cover_art is None:
+            # Fallback to Cover Art Archive if MusicBrainz gave a release MBID and we haven't tried it.
+            caa_mbid = (mb_info or {}).get("caa_release_mbid")
+            if fetch_artwork and caa_mbid and (overwrite or not current_art_embedded):
+                if on_step:
+                    on_step("Trying Cover Art Archive…")
+                cover_art = self._fetch_image(
+                    f"https://coverartarchive.org/release/{caa_mbid}/front-500", on_step, cancel_event
+                )
+
+        provenance = {
+            "status": "matched",
+            "sources": sources_used,
+            "score": round(best_score, 3),
+            "overwrite": bool(overwrite),
+            "enriched_at": utc_now_iso(),
+        }
+        if dz_score is not None:
+            provenance["deezer_score"] = round(dz_score, 3)
+            provenance["deezer_match_parts"] = dz_parts
+        if mb_score is not None:
+            provenance["musicbrainz_score"] = round(mb_score, 3)
+            provenance["musicbrainz_match_parts"] = mb_parts
+        if warnings:
+            provenance["warnings"] = warnings
+
+        self.store.apply_enrichment(
+            sid,
+            patch,
+            cover_art=cover_art,
+            provenance=provenance,
+            refresh_catalog=False,
+        )
+        return {
+            "status": "matched",
+            "title": patch.get("title") or title,
+            "sources": sources_used,
+            "score": round(best_score, 3),
+        }
+
+    # ------------------------------------------------------------- Deezer
+
+    def _dz_headers(self) -> dict[str, str]:
+        return {"User-Agent": "BragiSrv/1.0", "Accept": "application/json"}
+
+    def _mb_headers(self) -> dict[str, str]:
+        return {"User-Agent": self.mb_user_agent, "Accept": "application/json"}
+
+    def _fetch_json(self, url: str, service: str, cancel_event: threading.Event | None, max_retries: int | None = None) -> dict[str, Any] | None:
+        limiter = self.mb_limiter if service == "musicbrainz" else self.dz_limiter
+        headers = self._mb_headers() if service == "musicbrainz" else self._dz_headers()
+        retries = len(self.backoff_seconds) if max_retries is None else max_retries
+        last_status: int | None = None
+
+        for attempt in range(retries + 1):
+            if cancel_event is not None and cancel_event.is_set():
+                raise _EnrichCancelled()
+            if not limiter.wait(cancel_event):
+                raise _EnrichCancelled()
+
+            status: int | None = None
+            body = b""
+            try:
+                status, body, _hdrs = self.http_get(url, headers, self.request_timeout)
+            except HttpRequestError as e:
+                status = e.status
+
+            if status == 200:
+                try:
+                    data = json.loads(body.decode("utf-8"))
+                except (ValueError, UnicodeDecodeError):
+                    data = None
+                if isinstance(data, dict):
+                    if service == "deezer" and data.get("error"):
+                        # Deezer returns HTTP 200 with {"error": {...}} on quota errors.
+                        last_status = 429
+                    else:
+                        return data
+                else:
+                    last_status = status
+            elif status == 404:
+                return None
+            else:
+                last_status = status
+
+            # Retry on rate limits, 5xx, network timeouts, and bad JSON.
+            if attempt < retries:
+                delay = self.backoff_seconds[min(attempt, len(self.backoff_seconds) - 1)] if self.backoff_seconds else 0.05
+                if cancel_event is not None:
+                    if delay > 0 and cancel_event.wait(delay):
+                        raise _EnrichCancelled()
+                elif delay > 0:
+                    time.sleep(delay)
+
+        raise HttpRequestError(f"{service} request failed after {retries + 1} attempts (status={last_status})", status=last_status)
+
+    def _lookup_deezer(
+        self,
+        title: str,
+        artist: str | None,
+        expected_duration: float | None,
+        min_score: float,
+        song: dict[str, Any],
+        cancel_event: threading.Event | None,
+    ) -> tuple[dict[str, Any], float, dict[str, float]] | None:
+        clean_t = clean_query_title(title).replace('"', " ").strip()
+        clean_a = (artist or "").replace('"', " ").strip()
+        if clean_a and clean_a.lower() not in ("unknown", "various artists"):
+            q = f'artist:"{clean_a}" track:"{clean_t}"'
+        else:
+            q = clean_t or title
+
+        url = f"{DEEZER_BASE}/search?" + urllib.parse.urlencode({"q": q, "limit": 8})
+        data = self._fetch_json(url, "deezer", cancel_event)
+        results = (data or {}).get("data") or []
+
+        # If strict advanced query returned nothing, try a plain-text query fallback.
+        if not results and clean_a and q.startswith("artist:"):
+            plain_q = f"{clean_a} {clean_t}".strip()
+            plain_url = f"{DEEZER_BASE}/search?" + urllib.parse.urlencode({"q": plain_q, "limit": 8})
+            data = self._fetch_json(plain_url, "deezer", cancel_event)
+            results = (data or {}).get("data") or []
+
+        # Score all search items; then inspect details for top tied/near-tied candidates so
+        # we can prefer original studio albums over later compilations/reissues.
+        scored_items: list[tuple[float, dict[str, float], dict[str, Any]]] = []
+        for it in results:
+            if not isinstance(it, dict) or not it.get("id"):
+                continue
+            dz_artist = (it.get("artist") or {}).get("name")
+            dz_duration = it.get("duration")
+            sc, parts = score_candidate(
+                title, artist, expected_duration, it.get("title"), [dz_artist] if dz_artist else [], dz_duration
+            )
+            scored_items.append((sc, parts, it))
+
+        qualified = [entry for entry in scored_items if entry[0] >= min_score]
+        if not qualified:
+            return None
+
+        qualified.sort(key=lambda e: -e[0])
+        top_raw_score = qualified[0][0]
+        near_top = [entry for entry in qualified if entry[0] >= max(min_score, top_raw_score - 0.06)][:8]
+
+        finalists: list[tuple[str, float, dict[str, float], dict[str, Any]]] = []
+        for sc, parts, item in near_top:
+            full = item
+            try:
+                detail = self._fetch_json(f"{DEEZER_BASE}/track/{item['id']}", "deezer", cancel_event)
+                if isinstance(detail, dict) and detail.get("id"):
+                    full = {**item, **detail}
+            except _EnrichCancelled:
+                raise
+            except Exception:
+                full = item
+            finalists.append((full.get("release_date") or "9999-12-31", sc, parts, full))
+
+        # Choose among finalists by: fewest compilation keywords -> earliest release date -> highest raw score.
+        def finalist_rank(entry):
+            date_str, sc, parts, full = entry
+            album_title = ((full.get("album") or {}).get("title")) or ""
+            comp_pen = self._compilation_penalty(album_title)
+            return (comp_pen, date_str, -sc)
+
+        finalists.sort(key=finalist_rank)
+        _date_str, best_score, best_parts, chosen_full = finalists[0]
+        return self._normalize_deezer(chosen_full), best_score, best_parts
+
+    @staticmethod
+    def _compilation_penalty(album_title: str) -> float:
+        norm = f" {_normalize_text(album_title)} "
+        comp_words = (" compilation ", " greatest hits ", " best of ", " party ", " hits ")
+        pen = 0.0
+        if any(w in norm for w in comp_words):
+            pen += 1.0
+        if re.search(r"\bnow \d+\b", norm):
+            pen += 1.0
+        return pen
+
+    @staticmethod
+    def _normalize_deezer(full: dict[str, Any]) -> dict[str, Any]:
+        artist_obj = full.get("artist") or {}
+        album_obj = full.get("album") or {}
+        artist_name = artist_obj.get("name") or None
+
+        contributors = full.get("contributors") or []
+        main_and_feat = [
+            str(c["name"]) for c in contributors
+            if isinstance(c, dict) and c.get("name") and c.get("role") in ("Main", "Featured")
+        ]
+        artists = main_and_feat or ([artist_name] if artist_name else [])
+
+        bpm = full.get("bpm")
+        if not isinstance(bpm, (int, float)) or bpm <= 0:
+            bpm = None
+
+        ext_ids = {}
+        if full.get("id") is not None:
+            ext_ids["deezer_track"] = str(full["id"])
+        if album_obj.get("id") is not None:
+            ext_ids["deezer_album"] = str(album_obj["id"])
+        if artist_obj.get("id") is not None:
+            ext_ids["deezer_artist"] = str(artist_obj["id"])
+
+        dz_extra = {}
+        for k in ("gain", "link", "preview"):
+            if full.get(k) is not None:
+                dz_extra[k] = full[k]
+
+        cover_url = (
+            album_obj.get("cover_xl") or album_obj.get("cover_big") or album_obj.get("cover_medium")
+        )
+        # Skip Deezer's placeholder cover if empty string.
+
+        info = {
+            "title": full.get("title") or full.get("title_short"),
+            "artist": artist_name or (", ".join(artists) if artists else None),
+            "artists": artists,
+            "album": album_obj.get("title"),
+            "album_artist": (album_obj.get("artist") or {}).get("name") or artist_name,
+            "track_number": full.get("track_position") if isinstance(full.get("track_position"), int) and full["track_position"] > 0 else None,
+            "disc_number": full.get("disk_number") if isinstance(full.get("disk_number"), int) and full["disk_number"] > 0 else None,
+            "release_date": normalize_upload_date(full.get("release_date")),
+            "isrc": full.get("isrc") or None,
+            "bpm": round(float(bpm), 2) if bpm is not None else None,
+            "external_ids": ext_ids,
+            "extra": {"deezer": dz_extra} if dz_extra else {},
+            "cover_url": cover_url if isinstance(cover_url, str) and cover_url else None,
+        }
+        return info
+
+    # --------------------------------------------------------- MusicBrainz
+
+    def _mb_get(self, path: str, params: dict[str, Any], cancel_event: threading.Event | None) -> dict[str, Any] | None:
+        url = f"{MUSICBRAINZ_BASE}/{path}?" + urllib.parse.urlencode({"fmt": "json", **params})
+        return self._fetch_json(url, "musicbrainz", cancel_event)
+
+    def _score_mb_recording(
+        self, rec: dict[str, Any], query_title: str, query_artist: str | None, expected_duration: float | None
+    ) -> tuple[float, dict[str, float], str | None, list[str], list[str]]:
+        artist_disp, artists, mbids = _artist_credit_parts(rec.get("artist-credit"))
+        length_ms = rec.get("length")
+        cand_sec = (length_ms / 1000.0) if isinstance(length_ms, (int, float)) and length_ms > 0 else None
+        score, parts = score_candidate(
+            query_title, query_artist, expected_duration, rec.get("title"), artists or ([artist_disp] if artist_disp else []), cand_sec
+        )
+        # Small tie-breaker bonus from MusicBrainz's own search relevance score (0..100).
+        mb_rel = rec.get("score")
+        if isinstance(mb_rel, (int, float)):
+            score = min(1.0, round(score * 0.95 + (mb_rel / 100.0) * 0.05, 4))
+        return score, parts, artist_disp, artists, mbids
+
+    def _lookup_mb_by_isrc(
+        self,
+        isrc: str,
+        query_title: str,
+        query_artist: str | None,
+        expected_duration: float | None,
+        min_score: float,
+        song: dict[str, Any],
+        cancel_event: threading.Event | None = None,
+    ) -> tuple[dict[str, Any], float, dict[str, float]] | None:
+        clean_isrc = re.sub(r"\s+", "", isrc.strip())
+        if not clean_isrc:
+            return None
+        # inc=artists is valid on the ISRC resource (genres/release-groups are not).
+        data = self._mb_get(f"isrc/{urllib.parse.quote(clean_isrc, safe='')}", {"inc": "artists"}, cancel_event)
+        recs = (data or {}).get("recordings") or []
+        if not recs:
+            return None
+
+        scored_recs: list[tuple[float, dict[str, Any], dict[str, float], str | None, list[str], list[str]]] = []
+        for rec in recs:
+            if not isinstance(rec, dict) or not rec.get("id"):
+                continue
+            sc, parts, disp, artists, mbids = self._score_mb_recording(rec, query_title, query_artist, expected_duration)
+            if sc >= min_score:
+                scored_recs.append((sc, rec, parts, disp, artists, mbids))
+
+        if not scored_recs:
+            return None
+
+        # Prefer the earliest first-release-date among tied candidates (original recording
+        # rather than a later compilation entry sharing the same ISRC).
+        top_sc = max(r[0] for r in scored_recs)
+        near = [r for r in scored_recs if r[0] >= max(min_score, top_sc - 0.02)]
+        near.sort(key=lambda r: (str(r[1].get("first-release-date") or "9999-12-31"), -r[0]))
+        sc, rec, parts, disp, artists, mbids = near[0]
+        info = self._fetch_mb_details(rec["id"], parts, disp, artists, mbids, near[0][1].get("first-release-date"), song, cancel_event)
+        info["isrc"] = isrc
+        info["isrc_lookup"] = True
+        return info, sc, parts
+
+    def _search_musicbrainz(
+        self,
+        query_title: str,
+        query_artist: str | None,
+        expected_duration: float | None,
+        min_score: float,
+        song: dict[str, Any],
+        cancel_event: threading.Event | None = None,
+    ) -> tuple[dict[str, Any], float, dict[str, float]] | None:
+        t_clean = clean_query_title(query_title) or query_title
+        if query_artist and query_artist.lower() not in ("unknown", "unknown artist"):
+            q = f'recording:"{_lucene_escape(t_clean)}" AND artist:"{_lucene_escape(query_artist)}"'
+        else:
+            q = f'recording:"{_lucene_escape(t_clean)}"'
+
+        data = self._mb_get("recording/", {"query": q, "limit": 5}, cancel_event)
+        recs = (data or {}).get("recordings") or []
+        if not recs and query_artist:
+            # Fallback with looser unquoted query if quoted Lucene finds nothing.
+            q2 = f"{t_clean} {query_artist}".strip()
+            data = self._mb_get("recording/", {"query": q2, "limit": 5}, cancel_event)
+            recs = (data or {}).get("recordings") or []
+
+        best: tuple[dict[str, Any], float, dict[str, float], str | None, list[str], list[str]] | None = None
+        for rec in recs:
+            if not isinstance(rec, dict) or not rec.get("id"):
+                continue
+            sc, parts, disp, artists, mbids = self._score_mb_recording(rec, query_title, query_artist, expected_duration)
+            if best is None or sc > best[1]:
+                best = (rec, sc, parts, disp, artists, mbids)
+
+        if best is None or best[1] < min_score:
+            return None
+
+        rec, sc, parts, disp, artists, mbids = best
+        info = self._fetch_mb_details(rec["id"], parts, disp, artists, mbids, rec.get("first-release-date"), song, cancel_event)
+        return info, sc, parts
+
+    def _fetch_mb_details(
+        self,
+        mbid: str,
+        parts: dict[str, float],
+        disp: str | None,
+        artists: list[str],
+        mbids: list[str],
+        first_release_date: Any,
+        song: dict[str, Any],
+        cancel_event: threading.Event | None = None,
+    ) -> dict[str, Any]:
+        title = song.get("title")
+        album = None
+        album_mbid = None
+        release_date = normalize_upload_date(first_release_date)
+        genres: list[str] = []
+
+        # Best-effort detail lookup (genres + best release). Never fail the match if this call fails.
+        detail = None
+        try:
+            detail = self._mb_get(
+                f"recording/{mbid}",
+                {"inc": "artists+releases+genres+release-groups"},
+                cancel_event,
+            )
+        except _EnrichCancelled:
+            raise
+        except Exception:
+            try:
+                detail = self._mb_get(
+                    f"recording/{mbid}",
+                    {"inc": "artists+releases+genres"},
+                    cancel_event,
+                )
+            except _EnrichCancelled:
+                raise
+            except Exception:
+                detail = None
+
+        caa_release_mbid = None
+        if isinstance(detail, dict) and detail.get("id"):
+            title = detail.get("title") or title
+            d_disp, d_artists, d_mbids = _artist_credit_parts(detail.get("artist-credit"))
+            if d_disp:
+                disp, artists, mbids = d_disp, d_artists or artists, d_mbids or mbids
+            if detail.get("first-release-date"):
+                release_date = normalize_upload_date(detail["first-release-date"]) or release_date
+
+            raw_genres = detail.get("genres") or []
+            sorted_genres = sorted(
+                [g for g in raw_genres if isinstance(g, dict) and g.get("name")],
+                key=lambda g: (-int(g.get("count") or 0), str(g["name"])),
+            )
+            genres = [str(g["name"]) for g in sorted_genres[:5]]
+
+            rel = self._pick_release(detail.get("releases") or [], song.get("album"))
+            if rel is not None:
+                album = rel.get("title")
+                album_mbid = rel.get("id")
+                caa_release_mbid = rel.get("id")
+                rel_date = normalize_upload_date(rel.get("date"))
+                if rel_date:
+                    release_date = rel_date
+
+        ext_ids: dict[str, str] = {"musicbrainz_recording": str(mbid)}
+        if album_mbid:
+            ext_ids["musicbrainz_release"] = str(album_mbid)
+        if mbids:
+            ext_ids["musicbrainz_artist"] = mbids[0]
+
+        return {
+            "title": title,
+            "artist": disp,
+            "artists": artists,
+            "album": album,
+            "release_date": release_date,
+            "genres": genres,
+            "external_ids": ext_ids,
+            "artist_mbids": mbids,
+            "caa_release_mbid": caa_release_mbid,
+        }
+
+    @staticmethod
+    def _pick_release(releases: list[dict[str, Any]], album_hint: str | None) -> dict[str, Any] | None:
+        scored: list[tuple[tuple[float, str], dict[str, Any]]] = []
+        for rel in releases:
+            if not isinstance(rel, dict) or not rel.get("id"):
+                continue
+            rg = rel.get("release-group") or {}
+            primary = rg.get("primary-type")
+            secondary = rg.get("secondary-types") or []
+            status = str(rel.get("status") or "").lower()
+
+            sc = 0.0
+            if status == "official":
+                sc += 4.0
+            elif status == "promotion":
+                sc += 2.0
+            elif not status:
+                sc += 1.0
+
+            if primary == "Album":
+                sc += 4.0
+            elif primary in ("Single", "EP"):
+                sc += 1.0
+            if primary == "Compilation" or "Compilation" in secondary:
+                sc -= 6.0
+
+            if album_hint:
+                sc += 4.0 * text_similarity(album_hint, rel.get("title"))
+
+            # Sort ascending by (-score, release_date) -> highest score, earliest date first.
+            date_key = str(rel.get("date") or "9999-12-31")
+            scored.append(((-sc, date_key), rel))
+
+        if not scored:
+            return None
+        scored.sort(key=lambda item: item[0])
+        return scored[0][1]
+
+    # ------------------------------------------------------- image fetch
+
+    def _fetch_image(
+        self,
+        url: str,
+        on_step: Callable[[str], None] | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> tuple[bytes, str] | None:
+        headers = {"User-Agent": self.mb_user_agent if "musicbrainz" in url or "archive.org" in url else "BragiSrv/1.0"}
+        for attempt in range(2):
+            if cancel_event is not None and cancel_event.is_set():
+                raise _EnrichCancelled()
+            try:
+                status, body, hdrs = self.http_get(url, headers, 15.0)
+            except HttpRequestError as e:
+                status, body, hdrs = e.status, b"", {}
+            except _EnrichCancelled:
+                raise
+            except Exception:
+                status, body, hdrs = None, b"", {}
+            if status == 200 and body and len(body) <= MAX_COVER_BYTES and len(body) >= 64:
+                lower_hdrs = {str(k).lower(): str(v) for k, v in (hdrs or {}).items()}
+                mime = (lower_hdrs.get("content-type") or "").split(";")[0].strip().lower()
+                if body.startswith(b"\x89PNG"):
+                    mime = "image/png"
+                elif body.startswith(b"\xff\xd8\xff"):
+                    mime = "image/jpeg"
+                elif not mime.startswith("image/"):
+                    mime = "image/jpeg"
+                return body, mime
+            if attempt == 0:
+                if on_step:
+                    on_step("Retrying cover download…")
+                if cancel_event is not None:
+                    if cancel_event.wait(0.5):
+                        raise _EnrichCancelled()
+                else:
+                    time.sleep(0.5)
+        return None
+
+    # ------------------------------------------------------- patch merge
+
+    @staticmethod
+    def _build_patch(
+        song: dict[str, Any],
+        dz: dict[str, Any] | None,
+        mb: dict[str, Any] | None,
+        overwrite: bool,
+    ) -> tuple[dict[str, Any], str | None]:
+        patch: dict[str, Any] = {}
+
+        def current_val(key: str) -> Any:
+            return song.get(key)
+
+        def should_set_scalar(key: str, val: Any) -> bool:
+            if val is None or val == "":
+                return False
+            if overwrite:
+                return True
+            cur = current_val(key)
+            return cur is None or cur == "" or (isinstance(cur, list) and not cur)
+
+        # Display title & artist: canonical MusicBrainz recording if available, else Deezer.
+        core_title = (mb.get("title") if mb else None) or (dz.get("title") if dz else None)
+        core_artist = (mb.get("artist") if mb else None) or (dz.get("artist") if dz else None)
+        core_artists = (mb.get("artists") if mb and mb.get("artists") else None) or (dz.get("artists") if dz else None)
+
+        fname_stem = Path(song.get("audio", {}).get("filename") or "").stem
+        is_placeholder_title = not current_val("title") or current_val("title") == fname_stem or str(current_val("title")).startswith("trk_")
+
+        if core_title and (overwrite or is_placeholder_title):
+            patch["title"] = core_title
+        if core_artist and (overwrite or is_placeholder_title or not current_val("artist")):
+            patch["artist"] = core_artist
+        if core_artists and (overwrite or is_placeholder_title or not current_val("artists")):
+            patch["artists"] = core_artists
+            if "artist" not in patch:
+                patch["artist"] = ", ".join(core_artists)
+
+        # Album info: prefer MusicBrainz's curated non-compilation Album release when available,
+        # falling back to Deezer's album. Never mix a compilation's track number with a studio album title.
+        mb_album = (mb or {}).get("album")
+        dz_album = (dz or {}).get("album")
+        album_val = mb_album or dz_album
+        album_artist_val = (mb or {}).get("artist") or (dz or {}).get("album_artist")
+        if dz_album and not mb_album:
+            album_artist_val = (dz or {}).get("album_artist") or album_artist_val
+
+        if should_set_scalar("album", album_val):
+            patch["album"] = album_val
+        if should_set_scalar("album_artist", album_artist_val):
+            patch["album_artist"] = album_artist_val
+
+        # Track/disc positions are only consistent if Deezer's track came from the same album
+        # (or if only Deezer matched and album came from Deezer).
+        dz_album_matches = bool(dz_album and album_val and text_similarity(dz_album, album_val) >= 0.85)
+        dz_track = (dz or {}).get("track_number") if (dz_album_matches or not mb_album) else None
+        dz_disc = (dz or {}).get("disc_number") if (dz_album_matches or not mb_album) else None
+        if should_set_scalar("track_number", dz_track):
+            patch["track_number"] = dz_track
+        if should_set_scalar("disc_number", dz_disc):
+            patch["disc_number"] = dz_disc
+
+        # Genres: MusicBrainz genres; upgrade if empty or only YouTube's generic "Music".
+        mb_genres = (mb or {}).get("genres") or []
+        cur_genres = [str(g).lower() for g in (current_val("genres") or [])]
+        if mb_genres and (overwrite or not cur_genres or set(cur_genres) == {"music"}):
+            patch["genres"] = mb_genres
+
+        # Release date: prefer MusicBrainz canonical release / first-release date, else Deezer.
+        release_date = (mb or {}).get("release_date") or (dz or {}).get("release_date")
+        upload_date = (song.get("source") or {}).get("upload_date")
+        cur_release = current_val("release_date")
+        if release_date and (overwrite or not cur_release or cur_release == upload_date):
+            patch["release_date"] = release_date  # apply_song_patch also derives `year`.
+
+        bpm = (dz or {}).get("bpm")
+        if should_set_scalar("bpm", bpm):
+            patch["bpm"] = bpm
+
+        isrc = (dz or {}).get("isrc") or (mb or {}).get("isrc") or None
+        if isrc and (overwrite or not current_val("isrc")):
+            patch["isrc"] = isrc
+
+        ext_ids: dict[str, Any] = {}
+        ext_ids.update((mb or {}).get("external_ids") or {})
+        dz_ext = dict((dz or {}).get("external_ids") or {})
+        # Only link deezer_album ID when Deezer's album matches the album we stored.
+        if dz_ext.get("deezer_album") and not (dz_album_matches or not mb_album):
+            dz_ext.pop("deezer_album", None)
+        ext_ids.update(dz_ext)
+        if ext_ids:
+            patch["external_ids"] = ext_ids
+
+        if (dz or {}).get("extra"):
+            patch["extra"] = dz["extra"]
+
+        cover_url = (dz or {}).get("cover_url")
+        return patch, cover_url
