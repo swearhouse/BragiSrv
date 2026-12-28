@@ -1019,7 +1019,7 @@ class MetadataEnricher:
         self.store.refresh_catalog()
         return {"accepted": accepted, "failed": failed, "remaining": self.count_proposals()}
 
-    def _remove_proposals_for_song(self, song_id: str) -> None:
+    def remove_proposals_for_song(self, song_id: str) -> None:
         with self._lock:
             to_del = [pid for pid, p in self._proposals.items() if p.get("song_id") == song_id]
             if to_del:
@@ -1263,7 +1263,7 @@ class MetadataEnricher:
             refresh_catalog=True,
         )
         # Clear any stale review proposals for this song now that it is matched manually.
-        self._remove_proposals_for_song(song_id)
+        self.remove_proposals_for_song(song_id)
         return updated
 
     # ------------------------------------------------------------- Deezer

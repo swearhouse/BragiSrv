@@ -361,7 +361,7 @@ Base URL is `http://<server>:<port>` (default port `8080`).
 | `PATCH /api/v1/songs/<song_id>` | Partial update. Deep-merges `extra`, `library`, `playback`, `lyrics`, etc. Protects `id` and `audio.path`. Writes ID3 tags too unless `"sync_id3": false` in body. Returns updated song. |
 | `POST /api/v1/songs/<song_id>/played` | Increments `play_count` atomically and sets `last_played_at`. Optional body `{"increment": 1, "played_at": "2026-12-28T20:00:00Z"}`. Returns updated song. |
 | `GET /api/v1/songs/<song_id>/artwork` | Returns embedded/file cover art bytes (`image/jpeg`, `image/png`, …) or 404 if none. |
-| `DELETE /api/v1/songs/<song_id>` | Removes sidecar metadata from library. **Audio file is kept** unless `?delete_audio=true`. |
+| `DELETE /api/v1/songs/<song_id>` | Removes sidecar metadata from library. **Audio file is kept** unless `?delete_audio=true`. With `delete_audio=true`, permanently deletes the MP3 **and** sidecar `.json` from the share, removes the song from all playlists and `bragi-catalog.json`, and clears pending review proposals. Returns `{deleted, audio_deleted, sidecar_deleted, playlists_updated, warnings}`. |
 
 `GET /api/v1/songs` query parameters:
 - `q` — case-insensitive search across title, artist, album, filename, tags, genres

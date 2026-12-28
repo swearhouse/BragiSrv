@@ -187,6 +187,11 @@ For bare-metal installs: `.venv/bin/pip install -U yt-dlp` (or `.\.venv\Scripts\
 - The queue is kept **in memory**: restarting the service clears job history, but files already written to the share stay there. Existing files are skipped rather than re-downloaded (`overwrites: False`).
 - The library view scans `MUSIC_DIR` recursively (ignoring hidden folders, `@eaDir`, `#recycle`, etc.) and updates automatically when a download finishes.
 
+### Deleting a song and its metadata
+Click a song's **title** in the library list to open its metadata pop-up, then click the red **Delete…** button (top-right toolbar). A confirmation step inside the pop-up lists the exact files before anything is deleted:
+- **Delete permanently** deletes the **MP3 audio file** and its **`.json` sidecar metadata file** from the music share (permanent on NFS — cannot be undone), removes the song from **all playlists** and `bragi-catalog.json`, clears any pending review proposals for it, and stops playback if it is currently playing.
+- **Cancel** (or `Esc`) aborts without deleting anything.
+
 ## Metadata enrichment (MusicBrainz + Deezer)
 
 BragiSrv can look up clean song metadata online from **MusicBrainz** and **Deezer** (both free, no API key required) — great for YouTube downloads whose tags only contain a video title and channel name.
@@ -206,7 +211,7 @@ By default, pressing **Enrich** runs in **review mode**: BragiSrv finds the best
 
 - **✓ Accept** (or keyboard `A` / `Enter`) — writes the metadata into the sidecar JSON and MP3 ID3 tags, embeds cover art, and marks `library.matched = true`.
 - **✕ Decline** (or keyboard `D`) — dismisses the suggestion and leaves the song completely untouched.
-- **Search manually…** — search Deezer and/or MusicBrainz with your own query (artist, title, album) and click **Use this match** on whichever candidate you want.
+- **Search manually…** — opens a search box prefilled with the song's title & artist **without searching yet** — edit the query first, then click **Search** (or press Enter) and click **Use this match** on whichever candidate you want.
 
 Other details:
 - The **Review (N)** button in the Enrich card reopens pending proposals anytime; proposals persist across restarts (`.bragisrv/proposals.json`).

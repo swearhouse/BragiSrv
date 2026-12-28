@@ -381,10 +381,17 @@ def create_app(
     def api_v1_delete_song(song_id: str):
         delete_audio = bool(_bool_param(request.args.get("delete_audio"), False))
         try:
-            store.delete_song_files(song_id, delete_audio=delete_audio)
+            summary = store.delete_song_files(song_id, delete_audio=delete_audio)
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
         except OSError as exc:
-            return jsonify({"error": f"Could not delete file: {exc}"}), 500
-        return jsonify({"deleted": True, "id": song_id, "audio_deleted": delete_audio})
+            return jsonify({"error": f"Could not delete file from share (check NFS permissions): {exc}"}), 500
+        # Also clear any pending review proposals for the deleted song.
+        try:
+            enricher.remove_proposals_for_song(song_id)
+        except Exception:
+            pass
+        return jsonify({"deleted": True, "id": song_id, **summary})
 
     # Playlists
     @app.get("/api/v1/playlists")

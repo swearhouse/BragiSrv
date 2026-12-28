@@ -492,7 +492,8 @@ def test_library_listing_filters_and_sorts(client, settings):
 
     now = time.time()
     os.utime(music_dir / "a.MP3", (now - 100, now - 100))
-    os.utime(music_dir / "b.mp3", (now, now))
+    os.utime(music_dir / "Album" / "c.flac", (now - 50, now - 50))
+    os.utime(music_dir / "b.mp3", (now + 10, now + 10))
 
     data = client.get("/api/library").get_json()
     paths = [f["path"] for f in data["files"]]

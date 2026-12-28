@@ -834,25 +834,67 @@ class LibraryStore:
         audio_full = self.music_dir / Path(audio_rel)
         return read_artwork(audio_full)
 
-    def delete_song_files(self, song_id: str, delete_audio: bool = False) -> None:
-        """Remove a song from the metadata store (optionally deleting the audio file).
+    def delete_song_files(self, song_id: str, delete_audio: bool = False) -> dict[str, Any]:
+        """Remove a song's sidecar metadata and (optionally) its audio file from the share.
 
-        Default is non-destructive: removes sidecar metadata only. Playlists are left
-        referencing the song_id (tracks endpoint reports missing_song_ids).
+        - Always removes the sidecar ``<audio>.json`` and removes the entry from the library/catalog.
+        - When ``delete_audio=True``: permanently deletes the MP3/audio file from the share and
+          removes the song from all playlists (keeping track positions clean).
+        - If deleting the audio file fails (e.g. NFS permission denied), aborts BEFORE touching
+          the sidecar so the song stays intact in the library.
         """
+        warnings: list[str] = []
+        audio_deleted = False
+        sidecar_deleted = False
+        playlists_updated = 0
+
         with self._lock:
             doc = self._songs.get(song_id)
             if doc is None:
                 raise LibraryNotFoundError(f"Song not found: {song_id}")
+
             audio_path = self.music_dir / Path(doc["audio"]["path"])
+            if self._rel_path(audio_path) is None:
+                raise ValueError("Refusing to delete path outside music directory.")
+
             sc = self.sidecar_path(audio_path)
+
+            # Delete audio first so a permission error doesn't strip metadata from a surviving file.
             if delete_audio:
                 audio_path.unlink(missing_ok=True)
-            sc.unlink(missing_ok=True)
+                audio_deleted = not audio_path.exists()
+
+            try:
+                sc.unlink(missing_ok=True)
+                sidecar_deleted = not sc.exists()
+            except OSError as exc:
+                warnings.append(f"Audio deleted but sidecar file could not be removed: {exc}")
+
             self._songs.pop(song_id, None)
             self._song_by_path.pop(doc["audio"]["path"], None)
             self._sidecar_sigs.pop(song_id, None)
+            self._local_write_ts.pop(song_id, None)
+
+            # Clean playlist references when permanently deleting the song itself.
+            if delete_audio:
+                for pl_id, pl in list(self._playlists.items()):
+                    tracks = pl.get("tracks") or []
+                    filtered = [t for t in tracks if t.get("song_id") != song_id]
+                    if len(filtered) != len(tracks):
+                        pl_copy = deepcopy_dict(pl)
+                        pl_copy["tracks"] = filtered
+                        self._reindex_tracks(pl_copy)
+                        self._persist_playlist_locked(pl_copy, touch=True)
+                        playlists_updated += 1
+
         self.refresh_catalog()
+        return {
+            "song_id": song_id,
+            "audio_deleted": audio_deleted,
+            "sidecar_deleted": sidecar_deleted,
+            "playlists_updated": playlists_updated,
+            "warnings": warnings,
+        }
 
     # ------------------------------------------------------------- playlists
 
