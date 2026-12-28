@@ -771,6 +771,27 @@ select:disabled {
   min-width: 0;
 }
 
+.ignore-badge {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  font-size: 0.67rem;
+  font-weight: 600;
+  color: var(--muted);
+  background: rgba(152, 161, 182, 0.12);
+  border: 1px solid rgba(152, 161, 182, 0.3);
+  border-radius: 999px;
+  padding: 1px 7px;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+#metadata-ignore-btn.active-ignore {
+  background: var(--amber-dim);
+  border-color: rgba(242, 184, 75, 0.45);
+  color: var(--accent);
+}
+
 .match-badge {
   flex-shrink: 0;
   display: inline-flex;

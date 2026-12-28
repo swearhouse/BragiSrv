@@ -423,10 +423,13 @@ class MetadataEnricher:
                 raise EnrichConflictError("Those song(s) are already queued or being enriched.")
         else:
             all_songs, _ = self.store.list_songs(limit=None, offset=0)
+            # Bulk library jobs always skip ignored songs, regardless of only_unenriched.
+            all_songs = [s for s in all_songs if not bool((s.get("library") or {}).get("enrich_ignored"))]
             if only_unenriched:
                 all_songs = [
                     s for s in all_songs
                     if (s.get("extra") or {}).get("enrichment", {}).get("status") != "matched"
+                    and not bool((s.get("library") or {}).get("matched"))
                 ]
             target_ids = [s["id"] for s in all_songs]
 
@@ -538,7 +541,8 @@ class MetadataEnricher:
                     already_matched = bool((song.get("library") or {}).get("matched")) or (
                         (song.get("extra") or {}).get("enrichment", {}).get("status") == "matched"
                     )
-                    if job.only_unenriched and already_matched and not job.overwrite:
+                    is_ignored = bool((song.get("library") or {}).get("enrich_ignored"))
+                    if (job.is_bulk and is_ignored) or (job.only_unenriched and already_matched and not job.overwrite):
                         job.skipped_count += 1
                         job.processed += 1
                         continue

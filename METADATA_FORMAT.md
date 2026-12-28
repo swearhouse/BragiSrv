@@ -115,6 +115,7 @@ All fields listed below are always present in documents produced by BragiSrv.
   - `date_added` (ISO-8601 UTC, e.g. `"2026-12-28T17:05:00Z"`), `last_played_at` (ISO string | `null`)
   - `rating` (`1`–`5` | `null`, `null` = unrated), `favorite` (`bool`)
   - `matched` (`bool`, default `false`): `true` once matched by online metadata enrichment (MusicBrainz/Deezer). Also written inside MP3 files as ID3 `TXXX:BRAGI_MATCH` so it survives without the sidecar.
+  - `enrich_ignored` (`bool`, default `false`): when `true`, **bulk Enrich library runs skip this song** (even with `only_unenriched=false`) so unmatchable songs don't keep getting searched or proposed. Also stored in MP3 `TXXX:BRAGI_IGNORE`. Manual matching and explicit per-song enrich (`POST /api/v1/songs/<id>/enrich`) still work on ignored songs. Toggle via `POST /api/v1/songs/<id>/ignore` (`{"ignored": true/false}`) or `PATCH` `{"library": {"enrich_ignored": ...}}`; filter via `GET /api/v1/songs?enrich_ignored=true`. Setting `ignored=true` also removes any pending review proposals for that song.
   - `matched_at` (`string | null` ISO timestamp) and `match_sources` (`string[]`, e.g. `["deezer", "musicbrainz"]`). Filter songs via `GET /api/v1/songs?matched=true`.
   - `play_count` (`int`, default `0`), `skip_count` (`int`, default `0`)
   - `notes` (`string | null` — personal notes)

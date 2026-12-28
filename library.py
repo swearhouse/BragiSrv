@@ -579,6 +579,7 @@ class LibraryStore:
         playlist_id: str | None = None,
         favorite: bool | None = None,
         matched: bool | None = None,
+        enrich_ignored: bool | None = None,
         sort: str | None = None,
         order: str | None = None,
         limit: int | None = None,
@@ -629,6 +630,8 @@ class LibraryStore:
                 items = [d for d in items if bool(d.get("library", {}).get("favorite")) is favorite]
             if matched is not None:
                 items = [d for d in items if bool(d.get("library", {}).get("matched")) is matched]
+            if enrich_ignored is not None:
+                items = [d for d in items if bool(d.get("library", {}).get("enrich_ignored")) is enrich_ignored]
 
             sort_key_fn = self._sort_key_for(sort)
             if sort_key_fn is not None:

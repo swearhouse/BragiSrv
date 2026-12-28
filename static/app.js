@@ -36,6 +36,7 @@ const state = {
     lastMatchedSong: null,
     lastMatchedPath: null,
     lastManualSavedNote: "",
+    doneKind: "matched",
   },
 };
 
@@ -375,6 +376,7 @@ function renderLibrary() {
     subParts.push(f.name);
     subParts.push(formatDate(f.modified));
     const subLine = subParts.filter(Boolean).join(" · ");
+    const ignoreBadge = f.enrich_ignored ? `<span class="ignore-badge" title="Skipped by Enrich library runs (open metadata to unignore)">Ignored</span>` : "";
     let matchedBadge = "";
     if (f.matched) {
       const srcText = f.match_sources && f.match_sources.length ? f.match_sources.join(" + ") : "MusicBrainz / Deezer";
@@ -393,7 +395,7 @@ function renderLibrary() {
             : `<svg viewBox="0 0 24 24" width="14" height="14"><path d="M7 4.5v15l12-7.5z" fill="currentColor"/></svg>`}
         </button>
         <div class="track-info">
-          <div class="track-name-row"><button type="button" class="track-title-btn" title="Click to view metadata — ${esc(displayTitle)}" data-info-path="${esc(path)}">${esc(displayTitle)}</button>${matchedBadge}</div>
+          <div class="track-name-row"><button type="button" class="track-title-btn" title="Click to view metadata — ${esc(displayTitle)}" data-info-path="${esc(path)}">${esc(displayTitle)}</button>${matchedBadge}${ignoreBadge}</div>
           <div class="track-sub" title="${esc(f.name)}">${folder ? esc(folder) + " · " : ""}${esc(subLine)}</div>
         </div>
         ${f.id ? `<button type="button" class="track-enrich" title="Match metadata manually (edit search first)" aria-label="Match ${esc(displayTitle)}" data-enrich-song="${esc(f.id)}">
@@ -587,6 +589,9 @@ function bindEvents() {
     } else if (k === "d") {
       ev.preventDefault();
       declineCurrentProposal();
+    } else if (k === "i") {
+      ev.preventDefault();
+      ignoreCurrentProposalSong();
     }
   });
 
@@ -611,6 +616,8 @@ function bindEvents() {
       openManualSearch(sid, false);
     }
   });
+
+  on("metadata-ignore-btn", "click", toggleMetadataIgnore);
 
   on("metadata-delete-btn", "click", () => {
     if (!state.metadataModal.song || state.metadataModal.deleting) return;
@@ -654,6 +661,8 @@ function bindEvents() {
       const sel = $("done-pick-song");
       if (sel && sel.value) openManualSearch(sel.value, false);
     } else if (action === "manual-search") runManualSearch();
+    else if (action === "ignore-song") ignoreCurrentProposalSong();
+    else if (action === "ignore-manual-target") ignoreTargetSong(state.review.targetSongId);
     else if (action === "auto-suggest") runAutoSuggestForManualSong();
     else if (action === "manual-pick") applyManualCandidate(btn.dataset.source, btn.dataset.candidate);
     else if (action === "cancel-job" && state.activeEnrichJobObj) {
@@ -936,6 +945,7 @@ async function openMetadataModal(relPath) {
   $("metadata-copy").disabled = true;
   if ($("metadata-match-btn")) $("metadata-match-btn").disabled = true;
   if ($("metadata-delete-btn")) $("metadata-delete-btn").disabled = true;
+  if ($("metadata-ignore-btn")) $("metadata-ignore-btn").disabled = true;
   $("metadata-body").innerHTML = `<div class="muted-inline">Loading metadata…</div>`;
   document.querySelectorAll("[data-meta-tab]").forEach((b) => b.classList.toggle("active", b.dataset.metaTab === "overview"));
 
@@ -963,6 +973,7 @@ async function openMetadataModal(relPath) {
     state.metadataModal.song = song;
     $("metadata-copy").disabled = false;
     if ($("metadata-delete-btn")) $("metadata-delete-btn").disabled = !song.id;
+    if ($("metadata-ignore-btn")) $("metadata-ignore-btn").disabled = !song.id;
     renderMetadataModal();
   } catch (err) {
     if (!state.metadataModal.open) return;
@@ -1196,6 +1207,12 @@ function renderMetadataModal() {
   });
 
   const body = $("metadata-body");
+  if ($("metadata-ignore-btn")) {
+    const ign = !!(song.library && song.library.enrich_ignored);
+    $("metadata-ignore-btn").textContent = ign ? "Ignored ✓" : "Ignore enrich";
+    $("metadata-ignore-btn").classList.toggle("active-ignore", ign);
+    $("metadata-ignore-btn").disabled = state.metadataModal.deleting;
+  }
   if ($("metadata-match-btn")) $("metadata-match-btn").disabled = false;
   if ($("metadata-delete-btn")) {
     $("metadata-delete-btn").disabled = state.metadataModal.deleting;
@@ -1229,6 +1246,31 @@ function renderMetadataModal() {
     body.innerHTML = `<pre class="meta-code" style="max-height:none;">${esc(JSON.stringify(song, null, 2))}</pre>`;
   } else {
     body.innerHTML = renderMetadataOverview(song);
+  }
+}
+
+async function toggleMetadataIgnore() {
+  const song = state.metadataModal.song;
+  if (!song || !song.id || state.metadataModal.deleting) return;
+  const btn = $("metadata-ignore-btn");
+  if (btn) btn.disabled = true;
+  try {
+    const curIgnored = !!(song.library && song.library.enrich_ignored);
+    const updated = await api(`/api/v1/songs/${encodeURIComponent(song.id)}/ignore`, {
+      method: "POST",
+      body: { ignored: !curIgnored },
+    });
+    state.metadataModal.song = updated;
+    state.metadataModal.confirmingDelete = false;
+    renderMetadataModal();
+    await Promise.allSettled([loadLibrary(), pollProposals()]);
+    showToast(updated.library && updated.library.enrich_ignored
+      ? "Song ignored — skipped on future Enrich library runs."
+      : "Song unignored — included in Enrich library runs again.");
+  } catch (err) {
+    showToast(`Could not update ignore setting: ${err.message}`, "error");
+  } finally {
+    if (state.metadataModal.open && $("metadata-ignore-btn")) $("metadata-ignore-btn").disabled = false;
   }
 }
 
@@ -1462,10 +1504,13 @@ function renderReviewModal(force = false) {
   const job = state.activeEnrichJobObj;
 
   if (mode === "done") {
-    $("review-modal-title").textContent = "Match saved";
-    if ($("review-modal-sub")) $("review-modal-sub").textContent = "Metadata and cover art have been written to the song.";
+    const isIgn = state.review.doneKind === "ignored";
+    $("review-modal-title").textContent = isIgn ? "Song ignored" : "Match saved";
+    if ($("review-modal-sub")) $("review-modal-sub").textContent = isIgn
+      ? "It will be skipped by automatic Enrich library runs."
+      : "Metadata and cover art have been written to the song.";
     if ($("review-accept-all")) $("review-accept-all").hidden = true;
-    if ($("review-queue-info")) $("review-queue-info").textContent = "Saved ✓";
+    if ($("review-queue-info")) $("review-queue-info").textContent = isIgn ? "Ignored" : "Saved ✓";
     renderManualSavedView();
     return;
   }
@@ -1551,7 +1596,8 @@ function renderReviewModal(force = false) {
           <button type="button" class="btn btn-accept" data-review-action="accept" ${state.review.busyAction ? "disabled" : ""}>✓ Accept</button>
           <button type="button" class="btn btn-decline" data-review-action="decline" ${state.review.busyAction ? "disabled" : ""}>✕ Decline</button>
           <button type="button" class="btn btn-ghost" data-review-action="manual" ${state.review.busyAction ? "disabled" : ""}>Search manually…</button>
-          <span class="review-hint">Shortcuts: A / Enter = accept · D = decline</span>
+          <button type="button" class="btn btn-ghost" data-review-action="ignore-song" ${state.review.busyAction ? "disabled" : ""} title="Skip this song on future Enrich library runs">Ignore</button>
+          <span class="review-hint">Shortcuts: A / Enter = accept · D = decline · I = ignore</span>
         </div>`;
       $("review-body").innerHTML = html;
       return;
@@ -1600,7 +1646,7 @@ function renderReviewModal(force = false) {
   if (info) info.textContent = `Target: ${label}`;
 
   $("review-body").innerHTML = `
-    <div style="margin-bottom:12px;"><button type="button" class="btn btn-ghost btn-sm" data-review-action="back-to-proposal">&#8592; Back to review queue</button></div>
+    <div style="margin-bottom:12px;display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;"><button type="button" class="btn btn-ghost btn-sm" data-review-action="back-to-proposal">&#8592; Back to review queue</button><button type="button" class="btn btn-ghost btn-sm" data-review-action="ignore-manual-target" title="Skip this song on future Enrich library runs">Ignore this song</button></div>
     <div class="muted-inline" style="margin-bottom:10px;">Matching: <strong style="color:var(--text)">${esc(label)}</strong> · Sources: ${esc(enrichSources().join(" + ") || "none")}</div>
     <div class="manual-search-bar">
       <input type="text" id="manual-query-input" value="${esc(state.review.query)}" placeholder="Search artist, song title, album…" autocomplete="off">
@@ -1695,18 +1741,62 @@ async function runManualSearch() {
   }
 }
 
+async function ignoreCurrentProposalSong() {
+  const cur = currentProposal();
+  if (!cur || state.review.busyAction) return;
+  await ignoreTargetSong(cur.song_id, false);
+}
+
+async function ignoreTargetSong(songId, fromManual = true) {
+  if (!songId || state.review.busyAction) return;
+  state.review.busyAction = true;
+  try {
+    const updated = await api(`/api/v1/songs/${encodeURIComponent(songId)}/ignore`, {
+      method: "POST",
+      body: { ignored: true },
+    });
+    await Promise.allSettled([pollProposals(), loadLibrary()]);
+    state.review.busyAction = false;
+    if (state.review.open) {
+      state.review.manualShellKey = "";
+      if (fromManual) {
+        if (state.review.proposals.length > 0) {
+          state.review.mode = "proposal";
+          state.review.lastManualSavedNote = "⊘ Song ignored — skipped by future Enrich library runs. Next proposal ready.";
+          renderReviewModal(true);
+        } else {
+          state.review.lastMatchedSong = updated;
+          state.review.lastMatchedPath = updated && updated.audio ? updated.audio.path : null;
+          state.review.doneKind = "ignored";
+          state.review.mode = "done";
+          renderReviewModal(true);
+        }
+      } else {
+        state.review.mode = "proposal";
+        renderReviewModal(true);
+      }
+    }
+  } catch (err) {
+    state.review.busyAction = false;
+    alert(`Could not ignore song: ${err.message}`);
+  }
+}
+
 function renderManualSavedView() {
   const body = $("review-body");
   if (!body || !state.review.open) return;
+  const isIgn = state.review.doneKind === "ignored";
   const s = state.review.lastMatchedSong || {};
   const songOptions = (state.allFiles || [])
     .map((f) => `<option value="${esc(f.id || "")}">${esc((f.title || f.name) + (f.artist ? " — " + f.artist : ""))}</option>`)
     .join("");
   body.innerHTML = `
-    <div class="meta-section" style="border-color:rgba(74,222,128,0.45);padding:20px;text-align:center;">
-      <div style="font-size:2rem;color:var(--green);line-height:1;margin-bottom:8px;">✓</div>
-      <div style="font-size:1.05rem;font-weight:700;margin-bottom:6px;">Saved &amp; marked as matched</div>
-      <div class="muted-inline">Sidecar JSON, MP3 tags, cover art, and the green ✓ Matched badge are updated.</div>
+    <div class="meta-section" style="border-color:${isIgn ? "rgba(242,184,75,0.45)" : "rgba(74,222,128,0.45)"};padding:20px;text-align:center;">
+      <div style="font-size:2rem;color:${isIgn ? "var(--accent)" : "var(--green)"};line-height:1;margin-bottom:8px;">${isIgn ? "⊘" : "✓"}</div>
+      <div style="font-size:1.05rem;font-weight:700;margin-bottom:6px;">${isIgn ? "Ignored for auto-enrich" : "Saved &amp; marked as matched"}</div>
+      <div class="muted-inline">${isIgn
+        ? "Future Enrich library runs will skip this song. You can still match it manually anytime, or unignore it from its metadata pop-up (using the Ignored ✓ button)."
+        : "Sidecar JSON, MP3 tags, cover art, and the green ✓ Matched badge are updated."}</div>
     </div>
     <div class="compare-card" style="margin-top:12px;">
       ${metaRow("Title", plain(s.title))}
@@ -1794,6 +1884,7 @@ async function applyManualCandidate(source, candidateId) {
         state.review.lastManualSavedNote = `✓ Manually matched "${updated.title || ""}" — next proposal ready for review.`;
         renderReviewModal(true);
       } else {
+        state.review.doneKind = "matched";
         state.review.mode = "done";
         renderReviewModal(true);
       }

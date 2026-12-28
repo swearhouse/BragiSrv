@@ -79,6 +79,8 @@ export interface LibraryStats {
   favorite: boolean;
   /** True when matched by online metadata enrichment (also stored in MP3 TXXX:BRAGI_MATCH). */
   matched: boolean;
+  /** When true, skipped by bulk Enrich library runs (manual matching still allowed). */
+  enrich_ignored: boolean;
   matched_at: ISODateTimeString | null;
   match_sources: string[];
   play_count: number;

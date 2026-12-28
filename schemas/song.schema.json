@@ -130,13 +130,14 @@
       "type": "object",
       "additionalProperties": true,
       "required": [
-        "date_added", "rating", "favorite", "matched", "matched_at", "match_sources", "play_count", "skip_count", "last_played_at", "notes"
+        "date_added", "rating", "favorite", "matched", "enrich_ignored", "matched_at", "match_sources", "play_count", "skip_count", "last_played_at", "notes"
       ],
       "properties": {
         "date_added": { "type": "string", "description": "ISO-8601 UTC timestamp." },
         "rating": { "type": ["integer", "null"], "minimum": 1, "maximum": 5 },
         "favorite": { "type": "boolean" },
         "matched": { "type": "boolean", "description": "True when song metadata has been matched by online metadata enrichment (MusicBrainz/Deezer). Also written to MP3 TXXX:BRAGI_MATCH." },
+        "enrich_ignored": { "type": "boolean", "description": "When true, skipped by bulk Enrich library runs (no automatic search/proposals). Can still be matched manually. Also stored in MP3 TXXX:BRAGI_IGNORE." },
         "matched_at": { "type": ["string", "null"], "description": "ISO-8601 UTC timestamp when the song was matched." },
         "match_sources": { "type": "array", "items": { "type": "string" }, "description": "Metadata sources that matched this song, e.g. ['deezer', 'musicbrainz']." },
         "play_count": { "type": "integer", "minimum": 0 },

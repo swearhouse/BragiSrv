@@ -236,6 +236,7 @@ def create_app(
                     f["artist"] = meta.get("artist")
                     lib_meta = meta.get("library") or {}
                     f["matched"] = bool(lib_meta.get("matched"))
+                    f["enrich_ignored"] = bool(lib_meta.get("enrich_ignored"))
                     f["match_sources"] = lib_meta.get("match_sources") or []
                     enr_meta = (meta.get("extra") or {}).get("enrichment") or {}
                     f["match_score"] = enr_meta.get("score")
@@ -320,6 +321,7 @@ def create_app(
                 playlist_id=request.args.get("playlist_id") or None,
                 favorite=favorite,
                 matched=_bool_param(request.args.get("matched")),
+                enrich_ignored=_bool_param(request.args.get("enrich_ignored")),
                 sort=request.args.get("sort") or None,
                 order=request.args.get("order") or None,
                 limit=limit,
@@ -348,10 +350,35 @@ def create_app(
         if not isinstance(payload, dict):
             return jsonify({"error": "Expected a JSON object."}), 400
         sync_id3 = bool(payload.pop("sync_id3", True))
+        lib_patch = payload.get("library") if isinstance(payload.get("library"), dict) else {}
         try:
             doc = store.update_song(song_id, payload, sync_id3=sync_id3)
         except ValueError as exc:
             return jsonify({"error": str(exc)}), 400
+        if lib_patch.get("enrich_ignored") is True:
+            try:
+                enricher.remove_proposals_for_song(song_id)
+            except Exception:
+                pass
+        return jsonify(to_api_song(doc))
+
+    @app.post("/api/v1/songs/<song_id>/ignore")
+    def api_v1_set_song_ignore(song_id: str):
+        payload = request.get_json(silent=True) or {}
+        if not isinstance(payload, dict):
+            return jsonify({"error": "Expected a JSON object."}), 400
+        ignored = payload.get("ignored", True)
+        if not isinstance(ignored, bool):
+            return jsonify({"error": "'ignored' must be a boolean."}), 400
+        try:
+            doc = store.update_song(song_id, {"library": {"enrich_ignored": ignored}}, sync_id3=True)
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        if ignored:
+            try:
+                enricher.remove_proposals_for_song(song_id)
+            except Exception:
+                pass
         return jsonify(to_api_song(doc))
 
     @app.post("/api/v1/songs/<song_id>/played")

@@ -162,6 +162,8 @@ def _extract_id3(tags: ID3) -> dict[str, Any]:
             ext_ids["musicbrainz_release"] = val
         elif desc == "musicbrainz artist id" and val:
             ext_ids["musicbrainz_artist"] = val
+        elif desc == "bragi_ignore" and val and val != "0":
+            out.setdefault("library", {})["enrich_ignored"] = True
         elif desc == "bragi_match" and val and val != "0":
             srcs = [s.strip() for s in val.split(",") if s.strip() and s.strip() != "1"]
             out.setdefault("library", {})["matched"] = True
@@ -423,6 +425,12 @@ def write_tags(path: Path, doc: dict[str, Any]) -> bool:
                 if k.startswith("TXXX") and str(getattr(tags[k], "desc", "")).lower() == "bragi_match":
                     del tags[k]
             lib_doc = doc.get("library") or {}
+            for k in list(tags.keys()):
+                if k.startswith("TXXX") and str(getattr(tags[k], "desc", "")).lower() == "bragi_ignore":
+                    del tags[k]
+            if lib_doc.get("enrich_ignored"):
+                tags.add(TXXX(encoding=3, desc="BRAGI_IGNORE", text=["1"]))
+
             if lib_doc.get("matched"):
                 m_sources = lib_doc.get("match_sources") or []
                 m_val = ",".join(m_sources) if m_sources else "1"

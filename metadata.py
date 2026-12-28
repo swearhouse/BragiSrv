@@ -187,6 +187,7 @@ def new_song_document(rel_path: str, title: str | None = None, date_added: str |
             "rating": None,
             "favorite": False,
             "matched": False,
+            "enrich_ignored": False,
             "matched_at": None,
             "match_sources": [],
             "play_count": 0,
@@ -435,7 +436,7 @@ def apply_song_patch(doc: dict[str, Any], patch: dict[str, Any]) -> dict[str, An
             for lk, lv in sub.items():
                 if lk == "rating":
                     merged["rating"] = _as_int_or_none(lv, "library.rating", 1, 5)
-                elif lk in ("favorite", "matched"):
+                elif lk in ("favorite", "matched", "enrich_ignored"):
                     if not isinstance(lv, bool):
                         raise ValueError(f"'library.{lk}' must be a boolean.")
                     merged[lk] = lv
