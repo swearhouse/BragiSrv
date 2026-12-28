@@ -1,0 +1,62 @@
+# BragiSrv — CasaOS "Install a customized App" Docker Compose
+#
+# Prerequisites on the CasaOS host (see CASAOS_SETUP.md):
+#   1. Your NFS music share is mounted on the host (default below: /mnt/music).
+#      Edit the LEFT side of the /music volume in the CasaOS dialog if your mount path differs.
+#   2. Image "bragisrv:local" has been built on the CasaOS host:
+#        docker build -t bragisrv:local .
+#
+# Uses literal ports/volumes (no ${...} variables) so CasaOS's UI fields populate cleanly.
+
+services:
+  bragisrv:
+    image: bragisrv:local
+    container_name: bragisrv
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      - MUSIC_DIR=/music
+      - PORT=8080
+      - HOST=0.0.0.0
+      - MAX_CONCURRENT_DOWNLOADS=2
+    volumes:
+      - /mnt/music:/music
+    # If NFS uses root_squash (container root cannot write), uncomment and set a UID:GID
+    # that has write permission on the NAS export (check with `id` over SSH):
+    # user: "1000:1000"
+    x-casaos:
+      ports:
+        8080/tcp:
+          description:
+            en_us: BragiSrv web interface port
+      volumes:
+        /music:
+          bind: /mnt/music
+          description:
+            en_us: Host directory where the NFS music share is mounted
+      envs:
+        MUSIC_DIR:
+          description:
+            en_us: In-container music folder (leave as /music)
+        MAX_CONCURRENT_DOWNLOADS:
+          description:
+            en_us: Parallel YouTube downloads (1-8)
+
+x-casaos:
+  architectures:
+    - amd64
+    - arm64
+  main: bragisrv
+  author: BragiSrv
+  category: Music
+  store_app_id: bragisrv
+  id: bragisrv
+  name:
+    en_us: BragiSrv
+  tagline:
+    en_us: YouTube to MP3 on your music share
+  description:
+    en_us: "Paste YouTube links to download MP3s straight to your NFS music share, enrich metadata from MusicBrainz & Deezer, and manage playlists."
+  tips:
+    en_us: "Make sure your NFS share is mounted on the host and writable by the container user."

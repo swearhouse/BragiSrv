@@ -75,7 +75,7 @@ class LibraryStore:
 
         self._songs: dict[str, dict[str, Any]] = {}
         self._song_by_path: dict[str, str] = {}
-        self._sidecar_mtime_ns: dict[str, int] = {}
+        self._sidecar_sigs: dict[str, tuple[int, int]] = {}
         self._local_write_ts: dict[str, float] = {}
 
         self._playlists: dict[str, dict[str, Any]] = {}
@@ -92,6 +92,14 @@ class LibraryStore:
 
     def sidecar_path(self, audio_full_path: Path) -> Path:
         return audio_full_path.parent / (audio_full_path.name + ".json")
+
+    @staticmethod
+    def _file_sig(path: Path) -> tuple[int, int] | None:
+        try:
+            st = path.stat()
+            return (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
 
     def _rel_path(self, full_path: Path) -> str | None:
         base = os.path.abspath(str(self.music_dir))
@@ -159,13 +167,13 @@ class LibraryStore:
             claimed_sidecars: set[str] = set()
             new_songs: dict[str, dict[str, Any]] = {}
             new_by_path: dict[str, str] = {}
-            new_mtimes: dict[str, int] = {}
+            new_sigs: dict[str, tuple[int, int]] = {}
             used_ids: set[str] = set()
             with self._lock:
                 local_ts_snapshot = dict(self._local_write_ts)
                 existing_songs = dict(self._songs)
                 existing_by_path = dict(self._song_by_path)
-                existing_mtimes = dict(self._sidecar_mtime_ns)
+                existing_sigs = dict(self._sidecar_sigs)
 
             stats = {"songs": 0, "sidecars_created": 0, "sidecars_updated": 0, "imported_from_tags": 0}
 
@@ -183,18 +191,15 @@ class LibraryStore:
                 claimed_sidecars.add(sc_key)
 
                 existing_id = existing_by_path.get(rel)
-                sc_mtime = None
-                try:
-                    sc_mtime = sc_path.stat().st_mtime_ns if sc_path.exists() else None
-                except OSError:
-                    sc_mtime = None
+                sc_sig = self._file_sig(sc_path)
+                sc_mtime = sc_sig[0] if sc_sig is not None else None
 
-                # Fast path: sidecar unchanged and file stats unchanged.
+                # Fast path: sidecar unchanged (mtime + size signature) and audio file stats unchanged.
                 if (
                     not reload_tags
                     and existing_id is not None
-                    and sc_mtime is not None
-                    and existing_mtimes.get(existing_id) == sc_mtime
+                    and sc_sig is not None
+                    and existing_sigs.get(existing_id) == sc_sig
                 ):
                     cached_doc = existing_songs.get(existing_id)
                     if cached_doc is not None:
@@ -203,7 +208,7 @@ class LibraryStore:
                             doc = cached_doc
                             new_songs[doc["id"]] = doc
                             new_by_path[rel] = doc["id"]
-                            new_mtimes[doc["id"]] = sc_mtime
+                            new_sigs[doc["id"]] = sc_sig
                             used_ids.add(doc["id"])
                             stats["songs"] += 1
                             continue
@@ -275,22 +280,18 @@ class LibraryStore:
                     except OSError:
                         pass
 
-                final_sc_mtime = None
-                try:
-                    final_sc_mtime = sc_path.stat().st_mtime_ns
-                except OSError:
-                    pass
+                final_sc_sig = self._file_sig(sc_path)
 
                 # If a local API update happened while this scan was running, don't clobber it.
                 prev_write = local_ts_snapshot.get(doc["id"], 0)
                 if existing_id is not None and existing_id == doc["id"] and prev_write > scan_started:
                     doc = existing_songs[existing_id]
-                    final_sc_mtime = existing_mtimes.get(existing_id, final_sc_mtime)
+                    final_sc_sig = existing_sigs.get(existing_id, final_sc_sig)
 
                 new_songs[doc["id"]] = doc
                 new_by_path[rel] = doc["id"]
-                if final_sc_mtime is not None:
-                    new_mtimes[doc["id"]] = final_sc_mtime
+                if final_sc_sig is not None:
+                    new_sigs[doc["id"]] = final_sc_sig
                 stats["songs"] += 1
 
             # Playlists
@@ -342,13 +343,13 @@ class LibraryStore:
                     if ts > scan_started and path not in new_by_path and sid not in new_songs:
                         new_songs[sid] = doc
                         new_by_path[path] = sid
-                        mtime_val = self._sidecar_mtime_ns.get(sid)
-                        if mtime_val is not None:
-                            new_mtimes[sid] = mtime_val
+                        sig_val = self._sidecar_sigs.get(sid)
+                        if sig_val is not None:
+                            new_sigs[sid] = sig_val
 
                 self._songs = new_songs
                 self._song_by_path = new_by_path
-                self._sidecar_mtime_ns = new_mtimes
+                self._sidecar_sigs = new_sigs
                 self._playlists = new_playlists
                 self._playlist_paths = new_playlist_paths
                 self._playlist_mtime_ns = new_playlist_mtimes
@@ -481,10 +482,11 @@ class LibraryStore:
         if self.write_sidecars:
             sc = self.sidecar_path(audio_path)
             write_atomic_json(sc, doc)
-            try:
-                self._sidecar_mtime_ns[doc["id"]] = sc.stat().st_mtime_ns
-            except OSError:
-                self._sidecar_mtime_ns.pop(doc["id"], None)
+            sig = self._file_sig(sc)
+            if sig is not None:
+                self._sidecar_sigs[doc["id"]] = sig
+            else:
+                self._sidecar_sigs.pop(doc["id"], None)
         self._songs[doc["id"]] = doc
         self._song_by_path[doc["audio"]["path"]] = doc["id"]
         self._local_write_ts[doc["id"]] = time.time()
@@ -849,7 +851,7 @@ class LibraryStore:
             sc.unlink(missing_ok=True)
             self._songs.pop(song_id, None)
             self._song_by_path.pop(doc["audio"]["path"], None)
-            self._sidecar_mtime_ns.pop(song_id, None)
+            self._sidecar_sigs.pop(song_id, None)
         self.refresh_catalog()
 
     # ------------------------------------------------------------- playlists

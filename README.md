@@ -70,6 +70,14 @@ The easiest way on this machine — `ffmpeg` is already downloaded to `tools/ffm
   powershell -NoProfile -ExecutionPolicy Bypass -File .\start-local.ps1 -MusicDir "Z:\Music" -Port 8080
   ```
 
+## Deploy on CasaOS
+
+See **[`CASAOS_SETUP.md`](CASAOS_SETUP.md)** for a step-by-step guide tailored to CasaOS (mounting NFS on the host, building the `bragisrv:local` image over SSH, and importing the app with an icon into CasaOS via **Install a customized App**).
+
+Quick summary on your Windows PC:
+1. Run `.\build-deploy-zip.ps1` to create `BragiSrv-casaos.zip` (already generated in the project root) and keep `icon.png` handy.
+2. Follow `CASAOS_SETUP.md` Steps 1–3 and paste `casaos/docker-compose.casaos.yml` into CasaOS's custom app installer.
+
 ## Run without Docker
 
 You need **Python 3.10+**, **ffmpeg** (on `PATH`), and the NFS share mounted.
@@ -192,14 +200,32 @@ BragiSrv can look up clean song metadata online from **MusicBrainz** and **Deeze
 - **Provenance:** each enriched song records details in `extra.enrichment` (`status`, `sources`, `score`, per-source scores, `enriched_at`, and any `warnings`).
 - **Resilient to API outages:** MusicBrainz's public server often returns `503 busy`. BragiSrv rate-limits itself to ~1 request/sec and retries with backoff — and if MusicBrainz is unreachable it still saves the Deezer results and records a warning (never loses a song's enrichment because one source was down). Unmatched songs are left untouched in their tags.
 
-### How to use
-- **Web UI:** use the **Enrich metadata** card (choose Deezer and/or MusicBrainz, cover art, overwrite/skip-matched options) and click **Enrich library**. Live progress, current song/step, match counters, and a **Cancel** button are shown. Each track in the library also has a small hover button to enrich just that song.
-- **HTTP API** (background jobs with 1 sequential worker):
+### How to use — review, accept/decline & manual match
+
+By default, pressing **Enrich** runs in **review mode**: BragiSrv finds the best match and shows it to you **without changing any tags yet**. You decide for each proposal:
+
+- **✓ Accept** (or keyboard `A` / `Enter`) — writes the metadata into the sidecar JSON and MP3 ID3 tags, embeds cover art, and marks `library.matched = true`.
+- **✕ Decline** (or keyboard `D`) — dismisses the suggestion and leaves the song completely untouched.
+- **Search manually…** — search Deezer and/or MusicBrainz with your own query (artist, title, album) and click **Use this match** on whichever candidate you want.
+
+Other details:
+- The **Review (N)** button in the Enrich card reopens pending proposals anytime; proposals persist across restarts (`.bragisrv/proposals.json`).
+- **Accept all** is available in the review dialog when you want to accept multiple proposals at once.
+- **Manual match from any song:** click a song's title to open its metadata pop-up and click **Manual match**, or use the dropdown in the review dialog when the queue is empty.
+- **No automatic match found:** for single-song searches that find nothing, the review dialog automatically switches to manual search prefilled with the song's title & artist.
+- Want automatic application without review? Pass `"apply": true` in the API request body.
+- **HTTP API**:
 
   | Method & Path | Description |
   | --- | --- |
-  | `POST /api/v1/enrich` | Start a bulk/job enrichment. Body (all optional): `song_ids` (defaults to all songs), `sources` (`["deezer", "musicbrainz"]`), `overwrite` (`false`), `fetch_artwork` (`true`), `only_unenriched` (`true`, skips songs already marked `matched`), `min_score` (default `0.65`). Returns `201` job object. |
-  | `GET /api/v1/enrich` | List recent enrichment jobs (`{count, active, jobs}`). |
+  | `POST /api/v1/enrich` | Start an enrichment job. Body (all optional): `song_ids`, `sources`, `overwrite` (`false`), `fetch_artwork` (`true`), `only_unenriched` (`true`), `min_score` (`0.65`), **`apply` (`false` = queue proposals for review; `true` = auto-apply)**. Returns `201` job object. |
+  | `GET /api/v1/enrich/proposals` | List pending review proposals (`{count, proposals}`), each with `song_snapshot`, `proposal.patch`, `proposal.display`, `proposal.cover_urls`, and `proposal.score`. |
+  | `POST /api/v1/enrich/proposals/<proposal_id>/accept` | Apply that proposal to the song (`library.matched=true`, cover art embedded, sidecar & ID3 updated). |
+  | `POST /api/v1/enrich/proposals/<proposal_id>/decline` | Dismiss proposal without touching song. |
+  | `POST /api/v1/enrich/proposals/accept-all` | Apply all remaining proposals (`{accepted, failed, remaining}`). |
+  | `POST /api/v1/enrich/search` | Search candidates manually. Body: `query` (free text, e.g. `"artist title"`) or `title`+`artist`, `sources` (`["deezer","musicbrainz"]`), `limit` (`8`). Returns `{candidates: [{source, candidate_id, title, artist, album, year, duration, isrc, thumbnail, url, score}], warnings}`. |
+  | `POST /api/v1/songs/<song_id>/match` | Manually apply a specific candidate: `{source: "deezer"\|"musicbrainz", candidate_id: "...", fetch_artwork: true}`. Sets `library.matched=true` and clears pending proposals for that song. |
+  | `GET /api/v1/enrich` | List recent enrichment jobs (`{count, active, jobs, active_song_ids}`). |
   | `GET /api/v1/enrich/<job_id>` | Get one job's live progress and recent results. |
   | `POST /api/v1/enrich/<job_id>/cancel` | Cancel a queued/running job. |
   | `POST /api/v1/enrich/cancel-all` | Cancel all queued and running enrichment jobs (`{cancelled: N}`). |

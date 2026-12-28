@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -564,6 +566,8 @@ def test_matched_flag_backfill_manual_unmatch_and_id3_roundtrip(tmp_path):
     data["extra"]["enrichment"] = {"status": "matched", "sources": ["deezer"], "enriched_at": "2026-12-28T12:00:00Z"}
     data["library"].pop("matched", None)
     sc.write_text(json.dumps(data), encoding="utf-8")
+    future_t = time.time() + 5
+    os.utime(sc, (future_t, future_t))  # ensure distinct mtime even on coarse filesystems
 
     store.scan()
     song = store.get_song(sid)

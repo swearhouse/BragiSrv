@@ -34,30 +34,6 @@ FAKE_JPEG = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00" + b"\xab" * 200 + b"\xff\xd9"
 COVER_URL = "https://cdn-images.dzcdn.net/cover/test-1000x1000.jpg"
 
 
-def find_ffmpeg() -> str | None:
-    local = PROJECT_ROOT / "tools" / "ffmpeg" / "bin" / ("ffmpeg.exe" if __import__("os").name == "nt" else "ffmpeg")
-    if local.exists():
-        return str(local)
-    return shutil.which("ffmpeg")
-
-
-FFMPEG = find_ffmpeg()
-
-
-@pytest.fixture(scope="module")
-def base_mp3_bytes(tmp_path_factory) -> bytes:
-    ffmpeg = FFMPEG
-    if not ffmpeg:
-        pytest.skip("ffmpeg not available to synthesize real MP3 for enrichment tests")
-    out = tmp_path_factory.mktemp("synth") / "base.mp3"
-    subprocess.run(
-        [ffmpeg, "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=5", "-b:a", "128k", str(out)],
-        check=True,
-        capture_output=True,
-    )
-    return out.read_bytes()
-
-
 def write_test_song(music_dir: Path, filename: str, title: str, artist: str | None, base_bytes: bytes) -> Path:
     p = music_dir / filename
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -339,7 +315,7 @@ def test_combined_enrichment_fills_metadata_cover_and_validates_schema(enrich_en
     client, store, fake = enrich_env["client"], enrich_env["store"], enrich_env["fake"]
     song_id = store.list_songs()[0][0]["id"]
 
-    r = client.post(f"/api/v1/songs/{song_id}/enrich", json={"overwrite": False, "fetch_artwork": True})
+    r = client.post(f"/api/v1/songs/{song_id}/enrich", json={"overwrite": False, "fetch_artwork": True, "apply": True})
     assert r.status_code == 201
     job = wait_enrich_job(client, r.get_json()["id"])
     assert job["status"] == "completed"
@@ -502,7 +478,7 @@ def test_enrich_api_bulk_skip_unenriched_validation_and_cancel(enrich_env, base_
     assert client.post("/api/v1/enrich", json={"min_score": "bad"}).status_code == 400
 
     # Bulk job on all 5 songs with Deezer-only (fast, 0s limiter).
-    r = client.post("/api/v1/enrich", json={"sources": ["deezer"], "fetch_artwork": False, "only_unenriched": False})
+    r = client.post("/api/v1/enrich", json={"sources": ["deezer"], "fetch_artwork": False, "only_unenriched": False, "apply": True})
     assert r.status_code == 201
     job_id = r.get_json()["id"]
     done = wait_enrich_job(client, job_id)
@@ -511,7 +487,7 @@ def test_enrich_api_bulk_skip_unenriched_validation_and_cancel(enrich_env, base_
     assert done["matched_count"] == 5
 
     # Submitting with only_unenriched=True skips all matched songs -> total == 0.
-    r2 = client.post("/api/v1/enrich", json={"sources": ["deezer"], "only_unenriched": True})
+    r2 = client.post("/api/v1/enrich", json={"sources": ["deezer"], "only_unenriched": True, "apply": True})
     done2 = wait_enrich_job(client, r2.get_json()["id"])
     assert done2["total"] == 0
     assert done2["status"] == "completed"
@@ -528,7 +504,7 @@ def test_enrich_api_bulk_skip_unenriched_validation_and_cancel(enrich_env, base_
     app2.testing = True
     c2 = app2.test_client()
 
-    r3 = c2.post("/api/v1/enrich", json={"sources": ["musicbrainz"], "only_unenriched": False, "overwrite": False})
+    r3 = c2.post("/api/v1/enrich", json={"sources": ["musicbrainz"], "only_unenriched": False, "overwrite": False, "apply": True})
     jid3 = r3.get_json()["id"]
     # Give worker time to start processing song 1, then cancel.
     time.sleep(0.1)

@@ -1151,6 +1151,243 @@ select:disabled {
   }
 }
 
+/* Review & manual match modal */
+.modal-review {
+  width: min(1040px, 100%);
+}
+
+.review-compare {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.compare-card {
+  background: #13161f;
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  padding: 15px;
+}
+
+.compare-card.suggested {
+  border-color: rgba(74, 222, 128, 0.45);
+  background: linear-gradient(180deg, rgba(74, 222, 128, 0.05), transparent 40%), #13161f;
+}
+
+.compare-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.compare-label {
+  font-size: 0.75rem;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--muted);
+  font-weight: 700;
+}
+
+.compare-card.suggested .compare-label {
+  color: var(--green);
+}
+
+.score-pill {
+  background: var(--green-dim);
+  color: var(--green);
+  border: 1px solid rgba(74, 222, 128, 0.35);
+  font-weight: 700;
+  font-size: 0.78rem;
+  border-radius: 999px;
+  padding: 2px 10px;
+}
+
+.score-pill.mid {
+  background: var(--amber-dim);
+  color: var(--accent);
+  border-color: rgba(242, 184, 75, 0.35);
+}
+
+.cover-preview {
+  width: 100%;
+  max-width: 180px;
+  aspect-ratio: 1;
+  border-radius: 10px;
+  object-fit: cover;
+  background: #0e1017;
+  border: 1px solid var(--border);
+  display: block;
+  margin-bottom: 10px;
+}
+
+.review-title {
+  font-size: 1.05rem;
+  font-weight: 700;
+  margin-bottom: 3px;
+  word-break: break-word;
+}
+
+.review-sub {
+  color: var(--muted);
+  font-size: 0.86rem;
+  margin-bottom: 10px;
+  word-break: break-word;
+}
+
+.review-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 16px;
+  align-items: center;
+}
+
+.btn-accept {
+  background: #22c55e;
+  color: #052e16;
+  font-weight: 700;
+}
+
+.btn-accept:hover:not(:disabled) {
+  background: #4ade80;
+}
+
+.btn-decline {
+  background: var(--red-dim);
+  border-color: rgba(248, 113, 113, 0.45);
+  color: #fca5a5;
+}
+
+.btn-decline:hover:not(:disabled) {
+  background: rgba(248, 113, 113, 0.22);
+}
+
+.review-hint {
+  font-size: 0.76rem;
+  color: var(--muted);
+  margin-left: auto;
+}
+
+.preview-audio {
+  width: 100%;
+  height: 34px;
+  margin-top: 10px;
+}
+
+.source-badge {
+  display: inline-block;
+  font-size: 0.68rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  padding: 2px 7px;
+  border-radius: 5px;
+}
+
+.source-badge.deezer {
+  background: rgba(96, 165, 250, 0.15);
+  color: #93c5fd;
+  border: 1px solid rgba(96, 165, 250, 0.3);
+}
+
+.source-badge.musicbrainz {
+  background: rgba(192, 132, 252, 0.15);
+  color: #d8b4fe;
+  border: 1px solid rgba(192, 132, 252, 0.3);
+}
+
+.manual-search-bar {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.manual-search-bar input {
+  flex: 1;
+  background: #10131b;
+  color: var(--text);
+  border: 1px solid var(--border-strong);
+  border-radius: 9px;
+  padding: 10px 12px;
+  font: inherit;
+  font-size: 0.9rem;
+}
+
+.manual-search-bar input:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px rgba(242, 184, 75, 0.16);
+}
+
+.candidate-item {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px;
+  border: 1px solid var(--border);
+  background: #13161f;
+  border-radius: 10px;
+  margin-bottom: 8px;
+}
+
+.cand-thumb {
+  width: 52px;
+  height: 52px;
+  border-radius: 8px;
+  background: #0d1017;
+  border: 1px solid var(--border);
+  object-fit: cover;
+  flex-shrink: 0;
+  display: grid;
+  place-items: center;
+  color: var(--muted);
+  overflow: hidden;
+  font-weight: 700;
+  font-size: 1.1rem;
+}
+
+.cand-info {
+  flex: 1;
+  min-width: 0;
+}
+
+.cand-title {
+  font-weight: 600;
+  font-size: 0.92rem;
+  word-break: break-word;
+}
+
+.cand-sub {
+  color: var(--muted);
+  font-size: 0.8rem;
+  margin-top: 3px;
+  word-break: break-word;
+}
+
+.cand-meta-top {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  margin-bottom: 3px;
+  flex-wrap: wrap;
+}
+
+@media (max-width: 760px) {
+  .review-compare {
+    grid-template-columns: 1fr;
+  }
+
+  .candidate-item {
+    flex-wrap: wrap;
+  }
+
+  .review-hint {
+    display: none;
+  }
+}
+
 /* Scrollbars */
 ::-webkit-scrollbar {
   width: 8px;

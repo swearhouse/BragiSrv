@@ -503,6 +503,7 @@ def create_app(
             "sources": sources,
             "only_unenriched": bool(payload.get("only_unenriched", True)),
             "min_score": min_score,
+            "apply": bool(payload.get("apply", False)),
         }
 
     @app.get("/api/v1/enrich")
@@ -551,6 +552,74 @@ def create_app(
         except ValueError as exc:
             return jsonify({"error": str(exc)}), 400
         return jsonify(job), 201
+
+    # Match review queue (accept / decline proposals) & manual matching
+    @app.get("/api/v1/enrich/proposals")
+    def api_v1_list_proposals():
+        return jsonify({"count": enricher.count_proposals(), "proposals": enricher.list_proposals()})
+
+    @app.post("/api/v1/enrich/proposals/accept-all")
+    def api_v1_accept_all_proposals():
+        result = enricher.accept_all_proposals()
+        return jsonify(result)
+
+    @app.post("/api/v1/enrich/proposals/<proposal_id>/accept")
+    def api_v1_accept_proposal(proposal_id: str):
+        updated = enricher.accept_proposal(proposal_id)
+        return jsonify(
+            {
+                "accepted": True,
+                "song": to_api_song(updated),
+                "remaining": enricher.count_proposals(),
+            }
+        )
+
+    @app.post("/api/v1/enrich/proposals/<proposal_id>/decline")
+    def api_v1_decline_proposal(proposal_id: str):
+        enricher.decline_proposal(proposal_id)
+        return jsonify({"declined": True, "remaining": enricher.count_proposals()})
+
+    @app.post("/api/v1/enrich/search")
+    def api_v1_manual_search():
+        payload = request.get_json(silent=True) or {}
+        if not isinstance(payload, dict):
+            return jsonify({"error": "Expected a JSON object."}), 400
+        sources = payload.get("sources")
+        if sources is not None and not isinstance(sources, list):
+            return jsonify({"error": "'sources' must be a list."}), 400
+        try:
+            limit = int(payload.get("limit", 8))
+        except (TypeError, ValueError):
+            limit = 8
+        try:
+            result = enricher.manual_search(
+                query=payload.get("query") or None,
+                title=payload.get("title") or None,
+                artist=payload.get("artist") or None,
+                sources=sources,
+                limit=limit,
+            )
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        return jsonify(result)
+
+    @app.post("/api/v1/songs/<song_id>/match")
+    def api_v1_apply_manual_match(song_id: str):
+        payload = request.get_json(silent=True) or {}
+        if not isinstance(payload, dict):
+            return jsonify({"error": "Expected a JSON object."}), 400
+        source = payload.get("source")
+        candidate_id = payload.get("candidate_id")
+        try:
+            updated = enricher.apply_candidate(
+                song_id,
+                source=source if isinstance(source, str) else "",
+                candidate_id=candidate_id if isinstance(candidate_id, str) else "",
+                fetch_artwork=bool(payload.get("fetch_artwork", True)),
+            )
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        return jsonify(to_api_song(updated))
 
     return app
 

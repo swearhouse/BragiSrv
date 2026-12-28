@@ -29,7 +29,13 @@ from pathlib import Path
 from typing import Any, Callable
 
 from library import LibraryNotFoundError, LibraryStore
-from metadata import normalize_upload_date, utc_now_iso, year_from_date
+from metadata import (
+    normalize_upload_date,
+    read_json_safe,
+    utc_now_iso,
+    write_atomic_json,
+    year_from_date,
+)
 
 DEEZER_BASE = "https://api.deezer.com"
 MUSICBRAINZ_BASE = "https://musicbrainz.org/ws/2"
@@ -264,6 +270,7 @@ class EnrichJob:
     min_score: float
     only_unenriched: bool = True
     is_bulk: bool = False
+    apply: bool = False
     status: str = "queued"
     processed: int = 0
     current_song_id: str | None = None
@@ -304,6 +311,7 @@ class EnrichJob:
             "only_unenriched": self.only_unenriched,
             "results": list(self.results[-20:]),
             "overwrite": self.overwrite,
+            "apply": self.apply,
             "fetch_artwork": self.fetch_artwork,
             "sources": list(self.sources),
             "error": self.error,
@@ -351,6 +359,11 @@ class MetadataEnricher:
         self._lock = threading.RLock()
         self._workers: list[threading.Thread] = []
 
+        # Pending match proposals awaiting Accept / Decline review (persisted across restarts).
+        self._proposals: dict[str, dict[str, Any]] = {}
+        self._proposals_path = self.store.meta_dir / "proposals.json"
+        self._load_proposals()
+
         if start_worker:
             t = threading.Thread(target=self._worker_loop, name="bragi-enrich-worker", daemon=True)
             t.start()
@@ -366,6 +379,7 @@ class MetadataEnricher:
         sources: list[str] | None = None,
         only_unenriched: bool = True,
         min_score: float | None = None,
+        apply: bool = False,
     ) -> dict[str, Any]:
         import uuid
 
@@ -382,7 +396,7 @@ class MetadataEnricher:
         is_bulk = song_ids is None
         with self._lock:
             active_jobs = [j for j in self._jobs.values() if j.status in ("queued", "running")]
-            active_ids: set[str] = {sid for j in active_jobs for sid in j.song_ids}
+            active_ids: set[str] = {sid for j in active_jobs if not j.is_bulk for sid in j.song_ids}
             active_bulk = any(j.is_bulk for j in active_jobs)
 
         if is_bulk and active_bulk:
@@ -424,6 +438,7 @@ class MetadataEnricher:
             min_score=score_min,
             only_unenriched=bool(only_unenriched) if is_bulk else False,
             is_bulk=is_bulk,
+            apply=bool(apply),
         )
         with self._lock:
             # Re-check conflicts under lock before committing.
@@ -519,7 +534,9 @@ class MetadataEnricher:
                 with self._lock:
                     song = self.store.get_song(sid)
                     # Re-check at runtime: an earlier job may have already enriched this song.
-                    already_matched = (song.get("extra") or {}).get("enrichment", {}).get("status") == "matched"
+                    already_matched = bool((song.get("library") or {}).get("matched")) or (
+                        (song.get("extra") or {}).get("enrichment", {}).get("status") == "matched"
+                    )
                     if job.only_unenriched and already_matched and not job.overwrite:
                         job.skipped_count += 1
                         job.processed += 1
@@ -536,17 +553,30 @@ class MetadataEnricher:
                         with self._lock:
                             job.current_step = msg
 
-                    outcome = self.enrich_song(
-                        song,
-                        overwrite=job.overwrite,
-                        fetch_artwork=job.fetch_artwork,
-                        sources=job.sources,
-                        min_score=job.min_score,
-                        on_step=on_step,
-                        cancel_event=job.cancel_event,
-                    )
+                    if job.apply:
+                        outcome = self.enrich_song(
+                            song,
+                            overwrite=job.overwrite,
+                            fetch_artwork=job.fetch_artwork,
+                            sources=job.sources,
+                            min_score=job.min_score,
+                            on_step=on_step,
+                            cancel_event=job.cancel_event,
+                            apply=True,
+                        )
+                    else:
+                        outcome = self.propose_song(
+                            song,
+                            overwrite=job.overwrite,
+                            fetch_artwork=job.fetch_artwork,
+                            sources=job.sources,
+                            min_score=job.min_score,
+                            on_step=on_step,
+                            cancel_event=job.cancel_event,
+                            job_id=job.id,
+                        )
                     with self._lock:
-                        if outcome["status"] == "matched":
+                        if outcome["status"] in ("matched", "proposed"):
                             job.matched_count += 1
                         else:
                             job.unmatched_count += 1
@@ -595,7 +625,22 @@ class MetadataEnricher:
 
     # ------------------------------------------------------------ per-song
 
-    def enrich_song(
+    @staticmethod
+    def _snapshot_song(song: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "id": song.get("id"),
+            "title": song.get("title"),
+            "artist": song.get("artist"),
+            "album": song.get("album"),
+            "year": song.get("year"),
+            "genres": song.get("genres") or [],
+            "bpm": song.get("bpm"),
+            "isrc": song.get("isrc"),
+            "duration": (song.get("audio") or {}).get("duration"),
+            "matched": bool((song.get("library") or {}).get("matched")),
+        }
+
+    def lookup_song(
         self,
         song: dict[str, Any],
         overwrite: bool = False,
@@ -605,9 +650,9 @@ class MetadataEnricher:
         on_step: Callable[[str], None] | None = None,
         cancel_event: threading.Event | None = None,
     ) -> dict[str, Any]:
+        """Pure lookup (NO writes to library store). Returns patch, cover URLs, scores, provenance."""
         src = sources or list(SUPPORTED_ENRICH_SOURCES)
         score_min = self.default_min_score if min_score is None else min_score
-        sid = song["id"]
 
         title = str(song.get("title") or Path(song.get("audio", {}).get("filename", "")).stem)
         artist = song.get("artist") or None
@@ -667,40 +712,35 @@ class MetadataEnricher:
         if mb_info is not None:
             sources_used.append("musicbrainz")
 
+        snapshot = self._snapshot_song(song)
         if not sources_used:
-            provenance = {
-                "status": "no_match",
-                "sources": [],
-                "checked_at": utc_now_iso(),
-            }
+            provenance = {"status": "no_match", "sources": [], "checked_at": utc_now_iso()}
             if warnings:
                 provenance["warnings"] = warnings
-            try:
-                self.store.apply_enrichment(sid, {}, provenance=provenance, refresh_catalog=False)
-            except Exception:
-                pass
-            return {"status": "unmatched", "title": title, "sources": [], "score": None, "error": "; ".join(warnings) or None}
+            return {
+                "status": "unmatched",
+                "title": title,
+                "sources": [],
+                "score": None,
+                "patch": {},
+                "cover_urls": [],
+                "provenance": provenance,
+                "error": "; ".join(warnings) or None,
+                "song_snapshot": snapshot,
+            }
 
         best_score = max([s for s in (dz_score, mb_score) if s is not None] or [0.0])
-        patch, cover_url = self._build_patch(song, dz_info, mb_info, overwrite)
+        patch, dz_cover_url = self._build_patch(song, dz_info, mb_info, overwrite)
 
-        # Download & embed album art.
-        cover_art: tuple[bytes, str] | None = None
+        # Build ordered cover image URL list (Deezer CDN first, then Cover Art Archive).
         current_art_embedded = bool((song.get("artwork") or {}).get("embedded"))
-        if fetch_artwork and cover_url and (overwrite or not current_art_embedded):
-            if on_step:
-                on_step("Downloading & embedding cover art…")
-            cover_art = self._fetch_image(cover_url, on_step, cancel_event)
-
-        if cover_art is None:
-            # Fallback to Cover Art Archive if MusicBrainz gave a release MBID and we haven't tried it.
+        cover_urls: list[str] = []
+        if fetch_artwork and (overwrite or not current_art_embedded):
+            if dz_cover_url:
+                cover_urls.append(dz_cover_url)
             caa_mbid = (mb_info or {}).get("caa_release_mbid")
-            if fetch_artwork and caa_mbid and (overwrite or not current_art_embedded):
-                if on_step:
-                    on_step("Trying Cover Art Archive…")
-                cover_art = self._fetch_image(
-                    f"https://coverartarchive.org/release/{caa_mbid}/front-500", on_step, cancel_event
-                )
+            if caa_mbid:
+                cover_urls.append(f"https://coverartarchive.org/release/{caa_mbid}/front-500")
 
         provenance = {
             "status": "matched",
@@ -718,19 +758,513 @@ class MetadataEnricher:
         if warnings:
             provenance["warnings"] = warnings
 
-        self.store.apply_enrichment(
-            sid,
-            patch,
-            cover_art=cover_art,
-            provenance=provenance,
-            refresh_catalog=False,
-        )
+        core_title = (mb_info.get("title") if mb_info else None) or (dz_info.get("title") if dz_info else None) or title
+        core_artist = (mb_info.get("artist") if mb_info else None) or (dz_info.get("artist") if dz_info else None) or artist
+        release_date_val = patch.get("release_date")
+
         return {
             "status": "matched",
-            "title": patch.get("title") or title,
+            "title": patch.get("title") or core_title or title,
             "sources": sources_used,
             "score": round(best_score, 3),
+            "patch": patch,
+            "display": {
+                "title": core_title,
+                "artist": core_artist,
+                "album": (patch.get("album") or (dz_info.get("album") if dz_info else None) or (mb_info.get("album") if mb_info else None)),
+                "year": year_from_date(release_date_val) or (year_from_date(patch.get("release_date")) if patch.get("release_date") else None),
+            },
+            "cover_urls": cover_urls,
+            "provenance": provenance,
+            "error": None,
+            "song_snapshot": snapshot,
         }
+
+    def _fetch_cover_from_urls(
+        self,
+        urls: list[str] | None,
+        on_step: Callable[[str], None] | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> tuple[bytes, str] | None:
+        for url in urls or []:
+            if cancel_event is not None and cancel_event.is_set():
+                raise _EnrichCancelled()
+            if on_step:
+                on_step("Downloading & embedding cover art…")
+            img = self._fetch_image(url, on_step, cancel_event)
+            if img is not None:
+                return img
+        return None
+
+    def enrich_song(
+        self,
+        song: dict[str, Any],
+        overwrite: bool = False,
+        fetch_artwork: bool = True,
+        sources: list[str] | None = None,
+        min_score: float | None = None,
+        on_step: Callable[[str], None] | None = None,
+        cancel_event: threading.Event | None = None,
+        apply: bool = True,
+        refresh_catalog: bool = False,
+    ) -> dict[str, Any]:
+        """Look up a song and (by default) apply directly. If apply=False, returns raw lookup result."""
+        res = self.lookup_song(
+            song,
+            overwrite=overwrite,
+            fetch_artwork=fetch_artwork,
+            sources=sources,
+            min_score=min_score,
+            on_step=on_step,
+            cancel_event=cancel_event,
+        )
+        if not apply:
+            return res
+
+        if res["status"] == "matched":
+            cover_art = self._fetch_cover_from_urls(res["cover_urls"], on_step, cancel_event)
+            updated = self.store.apply_enrichment(
+                song["id"],
+                res["patch"],
+                cover_art=cover_art,
+                provenance=res["provenance"],
+                refresh_catalog=refresh_catalog,
+            )
+            return {
+                "status": "matched",
+                "title": updated.get("title") or res["title"],
+                "sources": res["sources"],
+                "score": res["score"],
+            }
+
+        # Unmatched with apply=True: record no_match provenance so skip-matched logic stays consistent.
+        try:
+            self.store.apply_enrichment(
+                song["id"], {}, provenance=res["provenance"], refresh_catalog=refresh_catalog
+            )
+        except Exception:
+            pass
+        return {
+            "status": "unmatched",
+            "title": res["title"],
+            "sources": [],
+            "score": None,
+            "error": res.get("error"),
+        }
+
+    # ------------------------------------------------------- review proposals
+
+    def _load_proposals(self) -> None:
+        try:
+            data = read_json_safe(self._proposals_path) or {}
+            items = data.get("proposals") or []
+            with self._lock:
+                for item in items:
+                    if isinstance(item, dict) and isinstance(item.get("id"), str) and isinstance(item.get("song_id"), str):
+                        self._proposals[item["id"]] = item
+        except Exception:
+            self._proposals = {}
+
+    def _save_proposals_locked(self) -> None:
+        try:
+            write_atomic_json(
+                self._proposals_path,
+                {"schema_version": 1, "proposals": list(self._proposals.values())},
+            )
+        except OSError:
+            pass
+
+    def propose_song(
+        self,
+        song: dict[str, Any],
+        overwrite: bool = False,
+        fetch_artwork: bool = True,
+        sources: list[str] | None = None,
+        min_score: float | None = None,
+        on_step: Callable[[str], None] | None = None,
+        cancel_event: threading.Event | None = None,
+        job_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Find a candidate match and enqueue it for user review WITHOUT changing song metadata."""
+        import uuid
+
+        res = self.lookup_song(
+            song,
+            overwrite=overwrite,
+            fetch_artwork=fetch_artwork,
+            sources=sources,
+            min_score=min_score,
+            on_step=on_step,
+            cancel_event=cancel_event,
+        )
+        if res["status"] != "matched":
+            return {
+                "status": "unmatched",
+                "title": res["title"],
+                "sources": [],
+                "score": None,
+                "error": res.get("error"),
+            }
+
+        # Refresh snapshot right before proposing in case tags changed during lookup.
+        try:
+            fresh_song = self.store.get_song(song["id"])
+            snapshot = self._snapshot_song(fresh_song)
+        except LibraryNotFoundError:
+            snapshot = res["song_snapshot"]
+
+        with self._lock:
+            # Replace an existing pending proposal for the same song instead of duplicating it.
+            existing_id = next(
+                (pid for pid, p in self._proposals.items() if p.get("song_id") == song["id"]),
+                None,
+            )
+            pid = existing_id or uuid.uuid4().hex[:12]
+            created_at = self._proposals[existing_id]["created_at"] if existing_id else time.time()
+            self._proposals[pid] = {
+                "id": pid,
+                "song_id": song["id"],
+                "job_id": job_id,
+                "created_at": created_at,
+                "song_snapshot": snapshot,
+                "proposal": {
+                    "patch": res["patch"],
+                    "display": res.get("display") or {},
+                    "cover_urls": res["cover_urls"],
+                    "sources": res["sources"],
+                    "score": res["score"],
+                    "provenance": res["provenance"],
+                },
+            }
+            self._save_proposals_locked()
+
+        return {
+            "status": "proposed",
+            "proposal_id": pid,
+            "title": res["title"],
+            "sources": res["sources"],
+            "score": res["score"],
+        }
+
+    def list_proposals(self) -> list[dict[str, Any]]:
+        with self._lock:
+            items = list(self._proposals.values())
+        out: list[dict[str, Any]] = []
+        for p in items:
+            item = dict(p)
+            # Show up-to-date current side on the comparison view.
+            try:
+                cur = self.store.get_song(p["song_id"])
+                item["song_snapshot"] = self._snapshot_song(cur)
+            except LibraryNotFoundError:
+                continue
+            out.append(item)
+        return out
+
+    def count_proposals(self) -> int:
+        with self._lock:
+            return len(self._proposals)
+
+    def accept_proposal(self, proposal_id: str, refresh_catalog: bool = True) -> dict[str, Any]:
+        import copy
+
+        with self._lock:
+            p = self._proposals.get(proposal_id)
+            if p is None:
+                raise LibraryNotFoundError(f"Review proposal not found or already handled: {proposal_id}")
+            p_copy = copy.deepcopy(p)
+
+        prop = p_copy["proposal"]
+        song_id = p_copy["song_id"]
+        try:
+            self.store.get_song(song_id)
+        except LibraryNotFoundError:
+            with self._lock:
+                self._proposals.pop(proposal_id, None)
+                self._save_proposals_locked()
+            raise
+
+        cover_art = self._fetch_cover_from_urls(prop.get("cover_urls"), None, None)
+        prov = {**prop.get("provenance", {}), "enriched_at": utc_now_iso()}
+        updated = self.store.apply_enrichment(
+            song_id,
+            prop.get("patch") or {},
+            cover_art=cover_art,
+            provenance=prov,
+            refresh_catalog=refresh_catalog,
+        )
+
+        with self._lock:
+            self._proposals.pop(proposal_id, None)
+            self._save_proposals_locked()
+        return updated
+
+    def decline_proposal(self, proposal_id: str) -> None:
+        with self._lock:
+            if proposal_id not in self._proposals:
+                raise LibraryNotFoundError(f"Review proposal not found or already handled: {proposal_id}")
+            del self._proposals[proposal_id]
+            self._save_proposals_locked()
+
+    def accept_all_proposals(self) -> dict[str, Any]:
+        ids = [p["id"] for p in self.list_proposals()]
+        accepted = 0
+        failed: list[dict[str, str]] = []
+        for pid in ids:
+            try:
+                self.accept_proposal(pid, refresh_catalog=False)
+                accepted += 1
+            except Exception as exc:
+                failed.append({"id": pid, "error": str(exc)})
+        self.store.refresh_catalog()
+        return {"accepted": accepted, "failed": failed, "remaining": self.count_proposals()}
+
+    def _remove_proposals_for_song(self, song_id: str) -> None:
+        with self._lock:
+            to_del = [pid for pid, p in self._proposals.items() if p.get("song_id") == song_id]
+            if to_del:
+                for pid in to_del:
+                    del self._proposals[pid]
+                self._save_proposals_locked()
+
+    # -------------------------------------------------------- manual matching
+
+    def manual_search(
+        self,
+        query: str | None = None,
+        title: str | None = None,
+        artist: str | None = None,
+        sources: list[str] | None = None,
+        limit: int = 8,
+        cancel_event: threading.Event | None = None,
+    ) -> dict[str, Any]:
+        """Search Deezer and/or MusicBrainz for candidates to manually match a song."""
+        src = list(dict.fromkeys(sources)) if sources else list(SUPPORTED_ENRICH_SOURCES)
+        if not src or any(s not in SUPPORTED_ENRICH_SOURCES for s in src):
+            raise ValueError(f"'sources' must be a non-empty subset of {list(SUPPORTED_ENRICH_SOURCES)}.")
+
+        q_free = (query or "").strip()
+        t_clean = clean_query_title(title or "").replace('"', " ").strip()
+        a_clean = (artist or "").replace('"', " ").strip()
+        if not q_free and not t_clean and not a_clean:
+            raise ValueError("Enter a search query (or title / artist) to search for matches.")
+
+        try:
+            limit_i = int(limit)
+        except (TypeError, ValueError):
+            limit_i = 8
+        limit_i = max(1, min(limit_i, 15))
+
+        def score_c(cand_title: str | None, cand_artist: str | None, cand_dur: Any) -> float:
+            if q_free:
+                # Score free-text query against title, "artist title", and "title artist".
+                opts = [
+                    text_similarity(q_free, cand_title),
+                    text_similarity(q_free, f"{cand_artist or ''} {cand_title or ''}"),
+                    text_similarity(q_free, f"{cand_title or ''} {cand_artist or ''}"),
+                ]
+                base = max(opts)
+                if _has_version_flag(q_free) != _has_version_flag(cand_title or ""):
+                    base *= 0.75
+                return round(base, 4)
+            sc, _ = score_candidate(
+                title or t_clean, artist, None, cand_title,
+                [cand_artist] if cand_artist else [], cand_dur
+            )
+            return sc
+
+        candidates: list[dict[str, Any]] = []
+        warnings: list[str] = []
+
+        if "deezer" in src:
+            try:
+                if q_free:
+                    q_dz = q_free
+                elif a_clean and a_clean.lower() not in ("unknown", "various artists"):
+                    q_dz = f'artist:"{a_clean}" track:"{t_clean}"'
+                else:
+                    q_dz = t_clean
+                url = f"{DEEZER_BASE}/search?" + urllib.parse.urlencode({"q": q_dz, "limit": limit_i})
+                data = self._fetch_json(url, "deezer", cancel_event, max_retries=1)
+                items = (data or {}).get("data") or []
+                if not items and not q_free and a_clean and q_dz.startswith("artist:"):
+                    plain_url = f"{DEEZER_BASE}/search?" + urllib.parse.urlencode({"q": f"{a_clean} {t_clean}", "limit": limit_i})
+                    data = self._fetch_json(plain_url, "deezer", cancel_event, max_retries=1)
+                    items = (data or {}).get("data") or []
+
+                for it in items:
+                    if not isinstance(it, dict) or not it.get("id"):
+                        continue
+                    dz_artist = (it.get("artist") or {}).get("name")
+                    album_obj = it.get("album") or {}
+                    thumb = album_obj.get("cover_medium") or album_obj.get("cover_big") or album_obj.get("cover_xl")
+                    candidates.append(
+                        {
+                            "source": "deezer",
+                            "candidate_id": str(it["id"]),
+                            "title": it.get("title") or it.get("title_short"),
+                            "artist": dz_artist,
+                            "album": album_obj.get("title"),
+                            "year": None,
+                            "duration": it.get("duration"),
+                            "isrc": it.get("isrc"),
+                            "thumbnail": thumb if isinstance(thumb, str) and thumb else None,
+                            "url": it.get("link") or f"https://www.deezer.com/track/{it['id']}",
+                            "score": score_c(it.get("title"), dz_artist, it.get("duration")),
+                        }
+                    )
+            except _EnrichCancelled:
+                raise
+            except Exception as exc:
+                warnings.append(f"Deezer search failed: {exc}")
+
+        if "musicbrainz" in src:
+            try:
+                if q_free:
+                    q_mb = _lucene_escape(q_free)
+                elif a_clean and a_clean.lower() not in ("unknown", "various artists"):
+                    q_mb = f'recording:"{_lucene_escape(t_clean)}" AND artist:"{_lucene_escape(a_clean)}"'
+                else:
+                    q_mb = f'recording:"{_lucene_escape(t_clean or q_free)}"'
+
+                # Light search query (no heavy inc) keeps MusicBrainz fast & less prone to 503.
+                data = self._mb_get("recording/", {"query": q_mb, "limit": limit_i}, cancel_event, max_retries=1)
+                recs = (data or {}).get("recordings") or []
+                for rec in recs:
+                    if not isinstance(rec, dict) or not rec.get("id"):
+                        continue
+                    disp, _artists, _mbids = _artist_credit_parts(rec.get("artist-credit"))
+                    length_ms = rec.get("length")
+                    dur_sec = (length_ms / 1000.0) if isinstance(length_ms, (int, float)) and length_ms > 0 else None
+                    mb_score_val = rec.get("score")
+                    sc = score_c(rec.get("title"), disp, dur_sec)
+                    if isinstance(mb_score_val, (int, float)):
+                        sc = round(min(1.0, sc * 0.9 + (mb_score_val / 100.0) * 0.1), 4)
+                    candidates.append(
+                        {
+                            "source": "musicbrainz",
+                            "candidate_id": rec["id"],
+                            "title": rec.get("title"),
+                            "artist": disp,
+                            "album": None,
+                            "year": year_from_date(normalize_upload_date(rec.get("first-release-date"))),
+                            "duration": dur_sec,
+                            "isrc": None,
+                            "thumbnail": None,
+                            "url": f"https://musicbrainz.org/recording/{rec['id']}",
+                            "score": sc,
+                        }
+                    )
+            except _EnrichCancelled:
+                raise
+            except Exception as exc:
+                warnings.append(f"MusicBrainz search failed: {exc}")
+
+        # Sort by relevance score descending (stable).
+        candidates.sort(key=lambda c: -(c.get("score") or 0.0))
+        return {"candidates": candidates, "warnings": warnings}
+
+    def apply_candidate(
+        self,
+        song_id: str,
+        source: str,
+        candidate_id: str,
+        fetch_artwork: bool = True,
+    ) -> dict[str, Any]:
+        """Manually apply a chosen Deezer track or MusicBrainz recording to a song."""
+        if source not in SUPPORTED_ENRICH_SOURCES:
+            raise ValueError(f"'source' must be one of {list(SUPPORTED_ENRICH_SOURCES)}.")
+        if not isinstance(candidate_id, str) or not candidate_id.strip():
+            raise ValueError("'candidate_id' is required.")
+        cid = candidate_id.strip()
+
+        song = self.store.get_song(song_id)  # raises LibraryNotFoundError if missing
+
+        cover_urls: list[str] = []
+        if source == "deezer":
+            full = self._fetch_json(
+                f"{DEEZER_BASE}/track/{urllib.parse.quote(cid, safe='')}", "deezer", None, max_retries=2
+            )
+            if not isinstance(full, dict) or not full.get("id"):
+                raise LibraryNotFoundError(f"Deezer track not found: {cid}")
+            dz_info = self._normalize_deezer(full)
+            patch, cover_url = self._build_patch(song, dz_info, None, overwrite=True)
+            if cover_url and fetch_artwork:
+                cover_urls.append(cover_url)
+            prov = {
+                "status": "matched",
+                "sources": ["deezer"],
+                "score": 1.0,
+                "method": "manual",
+                "enriched_at": utc_now_iso(),
+            }
+        else:
+            detail = None
+            try:
+                detail = self._mb_get(
+                    f"recording/{urllib.parse.quote(cid, safe='')}",
+                    {"inc": "artists+releases+genres+release-groups"},
+                    None,
+                )
+            except Exception:
+                detail = None
+            if not isinstance(detail, dict) or not detail.get("id"):
+                detail = self._mb_get(
+                    f"recording/{urllib.parse.quote(cid, safe='')}",
+                    {"inc": "artists+releases+genres"},
+                    None,
+                )
+            if not isinstance(detail, dict) or not detail.get("id"):
+                raise LibraryNotFoundError(f"MusicBrainz recording not found: {cid}")
+
+            disp, artists, mbids = _artist_credit_parts(detail.get("artist-credit"))
+            rel = self._pick_release(detail.get("releases") or [], song.get("album"))
+            raw_genres = detail.get("genres") or []
+            sorted_genres = sorted(
+                [g for g in raw_genres if isinstance(g, dict) and g.get("name")],
+                key=lambda g: (-int(g.get("count") or 0), str(g["name"])),
+            )
+            release_date = normalize_upload_date(detail.get("first-release-date"))
+            ext_ids = {"musicbrainz_recording": str(detail["id"])}
+            caa_mbid = None
+            if isinstance(rel, dict) and rel.get("id"):
+                ext_ids["musicbrainz_release"] = str(rel["id"])
+                caa_mbid = rel["id"]
+            if mbids:
+                ext_ids["musicbrainz_artist"] = mbids[0]
+
+            mb_info = {
+                "title": detail.get("title"),
+                "artist": disp,
+                "artists": artists,
+                "album": (rel or {}).get("title") if isinstance(rel, dict) else None,
+                "release_date": normalize_upload_date((rel or {}).get("date")) if isinstance(rel, dict) and rel.get("date") else release_date,
+                "genres": [str(g["name"]) for g in sorted_genres[:5]],
+                "external_ids": ext_ids,
+                "caa_release_mbid": caa_mbid,
+            }
+            patch, _ = self._build_patch(song, None, mb_info, overwrite=True)
+            if caa_mbid and fetch_artwork:
+                cover_urls.append(f"https://coverartarchive.org/release/{caa_mbid}/front-500")
+            prov = {
+                "status": "matched",
+                "sources": ["musicbrainz"],
+                "score": 1.0,
+                "method": "manual",
+                "enriched_at": utc_now_iso(),
+            }
+
+        cover_art = self._fetch_cover_from_urls(cover_urls, None, None)
+        updated = self.store.apply_enrichment(
+            song_id,
+            patch,
+            cover_art=cover_art,
+            provenance=prov,
+            refresh_catalog=True,
+        )
+        # Clear any stale review proposals for this song now that it is matched manually.
+        self._remove_proposals_for_song(song_id)
+        return updated
 
     # ------------------------------------------------------------- Deezer
 
@@ -925,9 +1459,15 @@ class MetadataEnricher:
 
     # --------------------------------------------------------- MusicBrainz
 
-    def _mb_get(self, path: str, params: dict[str, Any], cancel_event: threading.Event | None) -> dict[str, Any] | None:
+    def _mb_get(
+        self,
+        path: str,
+        params: dict[str, Any],
+        cancel_event: threading.Event | None,
+        max_retries: int | None = None,
+    ) -> dict[str, Any] | None:
         url = f"{MUSICBRAINZ_BASE}/{path}?" + urllib.parse.urlencode({"fmt": "json", **params})
-        return self._fetch_json(url, "musicbrainz", cancel_event)
+        return self._fetch_json(url, "musicbrainz", cancel_event, max_retries=max_retries)
 
     def _score_mb_recording(
         self, rec: dict[str, Any], query_title: str, query_artist: str | None, expected_duration: float | None

@@ -90,7 +90,7 @@
         <div class="card-header">
           <div>
             <h2>Enrich metadata</h2>
-            <p class="muted">Fill in album, genres, BPM, ISRC, MusicBrainz IDs &amp; cover art.</p>
+            <p class="muted">Review matches before saving — accept, decline, or pick manually.</p>
           </div>
         </div>
 
@@ -121,8 +121,11 @@
         </div>
 
         <div class="form-actions">
-          <button type="button" id="enrich-btn" class="btn btn-outline-accent"><span>Enrich library</span></button>
-          <span class="hint">MusicBrainz allows ~1 req/sec</span>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+            <button type="button" id="enrich-btn" class="btn btn-outline-accent"><span>Enrich library</span></button>
+            <button type="button" id="review-open-btn" class="btn btn-primary btn-sm" hidden>Review (<span id="review-count">0</span>)</button>
+          </div>
+          <span class="hint">Proposals shown for review</span>
         </div>
         <div id="enrich-error" class="form-error" style="margin-top:10px;" hidden></div>
         <div id="enrich-status" class="enrich-status" hidden></div>
@@ -187,9 +190,29 @@
           <button type="button" class="tab-btn active" data-meta-tab="overview" role="tab">Overview</button>
           <button type="button" class="tab-btn" data-meta-tab="json" role="tab">Raw JSON</button>
         </div>
-        <button type="button" id="metadata-copy" class="btn btn-ghost btn-sm">Copy JSON</button>
+        <div style="display:flex;gap:8px;">
+          <button type="button" id="metadata-match-btn" class="btn btn-outline-accent btn-sm" disabled>Manual match</button>
+          <button type="button" id="metadata-copy" class="btn btn-ghost btn-sm" disabled>Copy JSON</button>
+        </div>
       </div>
       <div id="metadata-body" class="modal-body"></div>
+    </div>
+  </div>
+
+  <div id="review-modal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="review-modal-title">
+    <div class="modal-card modal-review">
+      <div class="modal-header">
+        <div class="modal-head-text">
+          <h2 id="review-modal-title">Review matches</h2>
+          <p id="review-modal-sub" class="modal-sub"></p>
+        </div>
+        <button type="button" id="review-close" class="btn btn-ghost btn-icon" title="Close (Esc) — remaining proposals are kept" aria-label="Close review">&#10005;</button>
+      </div>
+      <div class="modal-toolbar" id="review-toolbar">
+        <span id="review-queue-info" class="muted-inline"></span>
+        <button type="button" id="review-accept-all" class="btn btn-outline-accent btn-sm" hidden>Accept all</button>
+      </div>
+      <div id="review-body" class="modal-body"></div>
     </div>
   </div>
 

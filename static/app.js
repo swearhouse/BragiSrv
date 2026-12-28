@@ -17,6 +17,22 @@ const state = {
   activeEnrichJobs: 0,
   activeEnrichSongIds: new Set(),
   metadataModal: { open: false, song: null, tab: "overview" },
+  activeEnrichJobObj: null,
+  review: {
+    open: false,
+    proposals: [],
+    mode: "proposal",
+    targetSongId: null,
+    query: "",
+    warnings: [],
+    cameFromProposal: false,
+    busyAction: false,
+    lastKey: "",
+    lastManualKey: "",
+    manualShellKey: "",
+    watchJobId: null,
+    watchSongId: null,
+  },
 };
 
 function $(id) {
@@ -527,7 +543,71 @@ function bindEvents() {
     });
   });
   document.addEventListener("keydown", (ev) => {
-    if (ev.key === "Escape" && state.metadataModal.open) closeMetadataModal();
+    if (ev.key === "Escape") {
+      if (state.review.open) {
+        closeReviewModal();
+        return;
+      }
+      if (state.metadataModal.open) closeMetadataModal();
+      return;
+    }
+    // Keyboard shortcuts for reviewing proposals (A / Enter = accept, D = decline).
+    if (!state.review.open || state.review.mode !== "proposal" || state.review.busyAction) return;
+    const tag = document.activeElement && document.activeElement.tagName;
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+    const k = (ev.key || "").toLowerCase();
+    if (k === "a" || ev.key === "Enter") {
+      ev.preventDefault();
+      acceptCurrentProposal();
+    } else if (k === "d") {
+      ev.preventDefault();
+      declineCurrentProposal();
+    }
+  });
+
+  on("review-open-btn", "click", () => openReviewModal());
+  on("review-close", "click", closeReviewModal);
+  on("review-modal", "click", (ev) => {
+    if (ev.target === $("review-modal")) closeReviewModal();
+  });
+  on("review-accept-all", "click", acceptAllProposals);
+
+  on("metadata-match-btn", "click", () => {
+    if (state.metadataModal.song) {
+      const sid = state.metadataModal.song.id;
+      closeMetadataModal();
+      openManualSearch(sid, false);
+    }
+  });
+
+  on("review-body", "click", (ev) => {
+    const btn = ev.target.closest("[data-review-action]");
+    if (!btn || state.review.busyAction) return;
+    const action = btn.dataset.reviewAction;
+    if (action === "accept") acceptCurrentProposal();
+    else if (action === "decline") declineCurrentProposal();
+    else if (action === "manual") openManualSearch(currentProposalSongId(), true);
+    else if (action === "manual-select") {
+      const sel = $("review-pick-song");
+      if (sel && sel.value) openManualSearch(sel.value, false);
+    }
+    else if (action === "back-to-proposal") {
+      state.review.mode = "proposal";
+      state.review.manualShellKey = "";
+      renderReviewModal(true);
+    } else if (action === "manual-search") runManualSearch();
+    else if (action === "manual-pick") applyManualCandidate(btn.dataset.source, btn.dataset.candidate);
+    else if (action === "cancel-job" && state.activeEnrichJobObj) {
+      api(`/api/v1/enrich/${encodeURIComponent(state.activeEnrichJobObj.id)}/cancel`, { method: "POST" })
+        .then(() => pollEnrich()).catch(() => {});
+    }
+  });
+
+  on("review-body", "keydown", (ev) => {
+    if (ev.key === "Enter" && ev.target && ev.target.id === "manual-query-input") {
+      ev.preventDefault();
+      if (!state.review.busyAction) runManualSearch();
+    }
   });
 
   document.addEventListener("click", async (ev) => {
@@ -623,15 +703,24 @@ async function submitEnrichment(songIds) {
 
   const btn = $("enrich-btn");
   if (!songIds && btn) btn.disabled = true;
+  // Review mode by default: proposals are shown for Accept / Decline before saving.
+  body.apply = false;
+
+  let submittedJob = null;
   try {
-    await api("/api/v1/enrich", { method: "POST", body });
+    submittedJob = await api("/api/v1/enrich", { method: "POST", body });
   } catch (err) {
     if (errBox) {
       errBox.textContent = err.message;
       errBox.hidden = false;
     }
   }
-  await pollEnrich();
+  await Promise.allSettled([pollEnrich(), pollProposals()]);
+  if (submittedJob) {
+    state.review.watchJobId = songIds && songIds.length === 1 ? submittedJob.id : null;
+    state.review.watchSongId = songIds && songIds.length === 1 ? songIds[0] : null;
+    openReviewModal();
+  }
 }
 
 function updateTrackEnrichButtons() {
@@ -649,16 +738,29 @@ async function pollEnrich() {
     const data = await api("/api/v1/enrich");
     state.activeEnrichJobs = data.active || 0;
     state.activeEnrichSongIds = new Set(data.active_song_ids || []);
+    state.activeEnrichJobObj = (data.jobs || []).find((j) => j.status === "running" || j.status === "queued") || null;
     updateTrackEnrichButtons();
     const serialized = JSON.stringify(data.jobs);
 
     let justFinished = false;
+    let watchedJobFinishedNoMatch = null;
     for (const job of data.jobs) {
       const prev = state.prevEnrichStatuses.get(job.id);
-      if (prev && (prev === "running" || prev === "queued") && job.status === "completed") {
-        justFinished = true;
+      if (prev && (prev === "running" || prev === "queued") && (job.status === "completed" || job.status === "cancelled")) {
+        if (job.status === "completed") justFinished = true;
+        if (job.id === state.review.watchJobId && job.unmatched_count > 0 && job.matched_count === 0) {
+          watchedJobFinishedNoMatch = state.review.watchSongId;
+          state.review.watchJobId = null;
+        }
       }
       state.prevEnrichStatuses.set(job.id, job.status);
+    }
+    if (watchedJobFinishedNoMatch) {
+      setTimeout(() => {
+        if (state.review.open && state.review.proposals.length === 0 && state.review.mode === "proposal") {
+          openManualSearch(watchedJobFinishedNoMatch, false);
+        }
+      }, 80);
     }
 
     if (serialized !== state.lastEnrichSerialized) {
@@ -687,7 +789,9 @@ function renderEnrich(jobs) {
   const job = activeJob || jobs[0];
   const isActive = job.status === "running" || job.status === "queued";
 
-  const labelMap = { queued: "Queued", running: "Enriching", completed: "Finished", cancelled: "Cancelled", error: "Error" };
+  const labelMap = job.apply
+    ? { queued: "Queued", running: "Applying", completed: "Finished", cancelled: "Cancelled", error: "Error" }
+    : { queued: "Queued", running: "Searching", completed: "Ready to review", cancelled: "Cancelled", error: "Error" };
   const badgeClass = job.status === "running" ? "processing" : (job.status === "completed" ? "completed" : (job.status === "error" ? "error" : (job.status === "cancelled" ? "cancelled" : "queued")));
 
   const barFillClass = job.status === "running" ? "processing" : "";
@@ -740,7 +844,7 @@ function renderEnrich(jobs) {
     ${isActive ? `<div class="enrich-current">${job.current_title ? esc(job.current_step || "Working…") + " — " + esc(job.current_title) : esc(job.current_step || "Starting…")}</div>
     <div class="enrich-current" style="font-size:0.75rem;opacity:0.85;">Runs on the server (continues if you close this tab). Click Cancel all to stop.</div>` : ""}
     <div class="job-meta" style="margin-top:8px;">
-      <span>Matched: <strong style="color:var(--green)">${esc(job.matched_count)}</strong></span>
+      <span>${job.apply ? "Matched" : "Proposals found"}: <strong style="color:var(--green)">${esc(job.matched_count)}</strong></span>
       <span>Not found: ${esc(job.unmatched_count)}</span>
       ${job.skipped_count ? `<span title="Skipped because already matched">Skipped: ${esc(job.skipped_count)}</span>` : ""}
       <span>Errors: ${job.error_count ? `<strong style="color:var(--red)">${esc(job.error_count)}</strong>` : 0}</span>
@@ -769,6 +873,7 @@ async function openMetadataModal(relPath) {
   $("modal-song-sub").textContent = "Loading saved metadata…";
   $("modal-cover").innerHTML = DEFAULT_COVER_SVG;
   $("metadata-copy").disabled = true;
+  if ($("metadata-match-btn")) $("metadata-match-btn").disabled = true;
   $("metadata-body").innerHTML = `<div class="muted-inline">Loading metadata…</div>`;
   document.querySelectorAll("[data-meta-tab]").forEach((b) => b.classList.toggle("active", b.dataset.metaTab === "overview"));
 
@@ -1027,6 +1132,7 @@ function renderMetadataModal() {
   });
 
   const body = $("metadata-body");
+  if ($("metadata-match-btn")) $("metadata-match-btn").disabled = false;
   if (state.metadataModal.tab === "json") {
     body.innerHTML = `<pre class="meta-code" style="max-height:none;">${esc(JSON.stringify(song, null, 2))}</pre>`;
   } else {
@@ -1066,11 +1172,389 @@ async function copyMetadataJson() {
   setTimeout(() => { btn.textContent = "Copy JSON"; }, 1600);
 }
 
+// ------------------------------------------------ Review & manual match modal
+
+function fmtShortDur(sec) {
+  if (sec == null || Number.isNaN(Number(sec))) return null;
+  const s = Math.max(0, Math.round(Number(sec)));
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+}
+
+function sourceBadges(sources) {
+  return (sources || []).map((s) => `<span class="source-badge ${esc(s)}">${esc(s)}</span>`).join(" ");
+}
+
+function currentProposal() {
+  return state.review.proposals && state.review.proposals.length ? state.review.proposals[0] : null;
+}
+
+function currentProposalSongId() {
+  const p = currentProposal();
+  return p ? p.song_id : state.review.targetSongId;
+}
+
+function buildManualQueryForSong(songId) {
+  const p = state.review.proposals.find((x) => x.song_id === songId);
+  const snap = p ? p.song_snapshot : null;
+  const track = state.allFiles.find((f) => f.id === songId);
+  const title = (snap && snap.title) || (track && track.title) || (track && basenameNoExt(track.name)) || "";
+  const artist = (snap && snap.artist) || (track && track.artist) || "";
+  return artist ? `${title} ${artist}` : title;
+}
+
+async function pollProposals() {
+  try {
+    const data = await api("/api/v1/enrich/proposals");
+    state.review.proposals = data.proposals || [];
+    const count = data.count || 0;
+    const btn = $("review-open-btn");
+    if (btn) {
+      btn.hidden = count === 0;
+      if ($("review-count")) $("review-count").textContent = count;
+    }
+    if (state.review.open && state.review.mode === "proposal") {
+      renderReviewModal(false);
+    }
+  } catch (_err) {
+    // Keep last known state.
+  }
+}
+
+function openReviewModal() {
+  const modal = $("review-modal");
+  if (!modal) return;
+  state.review.open = true;
+  state.review.mode = "proposal";
+  state.review.lastKey = "";
+  state.review.manualShellKey = "";
+  modal.hidden = false;
+  document.body.style.overflow = "hidden";
+  renderReviewModal(true);
+  Promise.allSettled([pollProposals(), pollEnrich()]).then(() => {
+    if (state.review.open) renderReviewModal(true);
+  });
+}
+
+function closeReviewModal() {
+  state.review.open = false;
+  state.review.mode = "proposal";
+  state.review.busyAction = false;
+  const modal = $("review-modal");
+  if (modal) {
+    modal.querySelectorAll("audio").forEach((a) => { try { a.pause(); } catch (_e) {} });
+    modal.hidden = true;
+  }
+  document.body.style.overflow = "";
+}
+
+async function acceptCurrentProposal() {
+  const cur = currentProposal();
+  if (!cur || state.review.busyAction) return;
+  state.review.busyAction = true;
+  renderReviewModal(true);
+  try {
+    await api(`/api/v1/enrich/proposals/${encodeURIComponent(cur.id)}/accept`, { method: "POST" });
+    await Promise.allSettled([pollProposals(), loadLibrary()]);
+  } catch (err) {
+    alert(`Could not apply match: ${err.message}`);
+  } finally {
+    state.review.busyAction = false;
+    if (state.review.open) renderReviewModal(false);
+  }
+}
+
+async function declineCurrentProposal() {
+  const cur = currentProposal();
+  if (!cur || state.review.busyAction) return;
+  state.review.busyAction = true;
+  renderReviewModal(true);
+  try {
+    await api(`/api/v1/enrich/proposals/${encodeURIComponent(cur.id)}/decline`, { method: "POST" });
+    await pollProposals();
+  } catch (err) {
+    alert(`Could not decline match: ${err.message}`);
+  } finally {
+    state.review.busyAction = false;
+    if (state.review.open) renderReviewModal(false);
+  }
+}
+
+async function acceptAllProposals() {
+  const count = state.review.proposals.length;
+  if (!count || state.review.busyAction) return;
+  if (!window.confirm(`Accept all ${count} remaining match proposal(s)?`)) return;
+  state.review.busyAction = true;
+  renderReviewModal(true);
+  try {
+    await api("/api/v1/enrich/proposals/accept-all", { method: "POST", body: {} });
+    await Promise.allSettled([pollProposals(), loadLibrary()]);
+  } catch (err) {
+    alert(`Accept all failed: ${err.message}`);
+  } finally {
+    state.review.busyAction = false;
+    if (state.review.open) renderReviewModal(false);
+  }
+}
+
+function renderReviewModal(force = false) {
+  const modal = $("review-modal");
+  if (!modal || !state.review.open) return;
+  const { mode, proposals } = state.review;
+  const cur = mode === "proposal" ? currentProposal() : null;
+  const job = state.activeEnrichJobObj;
+
+  $("review-modal-title").textContent = mode === "proposal" ? "Review matches" : "Manual match";
+  const sub = $("review-modal-sub");
+  const acceptAllBtn = $("review-accept-all");
+  const info = $("review-queue-info");
+
+  if (mode === "proposal") {
+    sub.textContent = "Accept to save into metadata & MP3 tags, Decline to skip, or search manually.";
+    if (acceptAllBtn) acceptAllBtn.hidden = proposals.length < 2;
+    if (info) info.textContent = `${proposals.length} proposal(s) waiting${job ? ` · searching library (${job.processed}/${job.total})` : ""}`;
+
+    const key = "proposal|" + (cur ? cur.id : "none") + "|" + JSON.stringify(cur ? cur.song_snapshot : null) +
+      "|" + (job ? `${job.status}:${job.processed}:${job.current_step}` : "idle") + "|" + state.review.busyAction;
+    if (!force && key === state.review.lastKey) return;
+    state.review.lastKey = key;
+
+    let html = "";
+    if (cur) {
+      const snap = cur.song_snapshot || {};
+      const p = cur.proposal || {};
+      const patch = p.patch || {};
+      const scorePct = p.score != null ? Math.round(p.score * 100) : null;
+      const scoreClass = p.score != null && p.score < 0.8 ? "score-pill mid" : "score-pill";
+      const coverUrl = p.cover_urls && p.cover_urls.length ? p.cover_urls[0] : null;
+      const ext = patch.external_ids || {};
+      const prevAudio = patch.extra && patch.extra.deezer && patch.extra.deezer.preview;
+
+      const curRows = [
+        metaRow("Title", plain(snap.title)),
+        metaRow("Artist", plain(snap.artist)),
+        metaRow("Album", plain(snap.album)),
+        metaRow("Year", plain(snap.year)),
+        metaRow("Genres", chips(snap.genres)),
+        metaRow("BPM", plain(snap.bpm)),
+        metaRow("ISRC", plain(snap.isrc)),
+        metaRow("Duration", fmtShortDur(snap.duration)),
+        metaRow("Status", snap.matched ? `<span style="color:var(--green)">Already matched</span>` : "Not matched yet"),
+      ].join("");
+
+      const disp = p.display || {};
+      const sugTitle = disp.title || patch.title || snap.title;
+      const sugArtist = disp.artist || patch.artist || snap.artist;
+      const sugRows = [
+        metaRow("Title", `<strong>${plain(sugTitle)}</strong>`),
+        metaRow("Artist", plain(sugArtist)),
+        metaRow("Album", plain(patch.album || disp.album) || `<span class="muted-inline">—</span>`),
+        metaRow("Release date", plain(patch.release_date)),
+        metaRow("Genres", chips(patch.genres)),
+        metaRow("BPM", plain(patch.bpm)),
+        metaRow("ISRC", plain(patch.isrc)),
+        ext.musicbrainz_recording ? metaRow("MusicBrainz", `<a href="https://musicbrainz.org/recording/${encodeURIComponent(ext.musicbrainz_recording)}" target="_blank" rel="noopener noreferrer" style="color:var(--accent)">View recording ↗</a>`) : "",
+        ext.deezer_track ? metaRow("Deezer", `<a href="https://www.deezer.com/track/${encodeURIComponent(ext.deezer_track)}" target="_blank" rel="noopener noreferrer" style="color:var(--accent)">View track ↗</a>`) : "",
+      ].join("");
+
+      html = `
+        <div class="review-compare">
+          <div class="compare-card">
+            <div class="compare-head"><span class="compare-label">Current metadata</span></div>
+            ${curRows}
+          </div>
+          <div class="compare-card suggested">
+            <div class="compare-head">
+              <span class="compare-label">Suggested match</span>
+              ${scorePct != null ? `<span class="${scoreClass}">${scorePct}% match</span>` : ""}
+            </div>
+            <div style="margin-bottom:10px;">${sourceBadges(p.sources)}</div>
+            ${coverUrl ? `<img class="cover-preview" src="${esc(coverUrl)}" alt="Suggested cover" onerror="this.remove()">` : ""}
+            ${sugRows}
+            ${prevAudio ? `<div class="muted-inline" style="margin-top:10px;">Preview suggested audio (30s):</div><audio class="preview-audio" controls preload="none" src="${esc(prevAudio)}"></audio>` : ""}
+          </div>
+        </div>
+        ${"title" in patch ? "" : `<div class="muted-inline" style="margin-top:10px;font-size:0.78rem;">Note: <strong>Overwrite title &amp; artist</strong> is off, so Accept keeps your current title/artist and fills in the album, genres, BPM, ISRC, IDs, and cover art shown above. Check that option in the Enrich card to also replace title &amp; artist.</div>`}
+        <div class="review-actions">
+          <button type="button" class="btn btn-accept" data-review-action="accept" ${state.review.busyAction ? "disabled" : ""}>✓ Accept</button>
+          <button type="button" class="btn btn-decline" data-review-action="decline" ${state.review.busyAction ? "disabled" : ""}>✕ Decline</button>
+          <button type="button" class="btn btn-ghost" data-review-action="manual" ${state.review.busyAction ? "disabled" : ""}>Search manually…</button>
+          <span class="review-hint">Shortcuts: A / Enter = accept · D = decline</span>
+        </div>`;
+      $("review-body").innerHTML = html;
+      return;
+    }
+
+    if (job) {
+      const pct = Math.min(100, Math.max(0, Number(job.progress) || 0));
+      $("review-body").innerHTML = `
+        <div class="empty" style="text-align:left;padding:22px;">
+          <div style="font-weight:600;font-size:1rem;margin-bottom:6px;">Searching Deezer &amp; MusicBrainz for matches…</div>
+          <div class="muted-inline">Proposals will appear here automatically as they are found. ${esc(job.processed)} / ${esc(job.total)} songs checked so far.</div>
+          <div class="progress-track" style="margin-top:12px;"><div class="progress-fill processing" style="width:${pct}%"></div></div>
+          ${job.current_title ? `<div class="enrich-current">${esc(job.current_step || "")} — ${esc(job.current_title)}</div>` : ""}
+          <div style="margin-top:14px;"><button type="button" class="btn btn-ghost btn-sm" data-review-action="cancel-job">Stop searching</button></div>
+        </div>`;
+      return;
+    }
+
+    const songOptions = (state.allFiles || []).map((f) =>
+      `<option value="${esc(f.id || "")}">${esc((f.title || f.name) + (f.artist ? " — " + f.artist : ""))}</option>`
+    ).join("");
+    $("review-body").innerHTML = `
+      <div class="empty" style="text-align:left;padding:22px;">
+        <div style="font-weight:600;color:var(--text);margin-bottom:6px;">No match proposals waiting for review.</div>
+        <div class="muted-inline">Press <strong>Enrich library</strong> to search and review new suggestions, or manually match any song below:</div>
+        ${songOptions ? `
+          <div style="display:flex;gap:8px;margin-top:14px;flex-wrap:wrap;">
+            <select id="review-pick-song" style="flex:1;min-width:200px;">${songOptions}</select>
+            <button type="button" class="btn btn-outline-accent btn-sm" data-review-action="manual-select">Manual match</button>
+          </div>` : '<div class="muted-inline" style="margin-top:10px;">Library is empty — download some songs first.</div>'}
+      </div>`;
+    return;
+  }
+
+  // Manual mode: never rebuild an already-rendered shell so late async completions / polls
+  // can never wipe the search input or the loaded results list.
+  const manualKey = `manual|${state.review.targetSongId}`;
+  if (state.review.manualShellKey === manualKey) return;
+  state.review.manualShellKey = manualKey;
+  const sid = state.review.targetSongId;
+  const track = (state.allFiles || []).find((f) => f.id === sid);
+  const label = track ? (track.title || track.name) + (track.artist ? " — " + track.artist : "") : sid;
+
+  sub.textContent = "Search MusicBrainz & Deezer and pick the right track to apply.";
+  if (acceptAllBtn) acceptAllBtn.hidden = true;
+  if (info) info.textContent = `Target: ${label}`;
+
+  $("review-body").innerHTML = `
+    <div style="margin-bottom:12px;"><button type="button" class="btn btn-ghost btn-sm" data-review-action="back-to-proposal">&#8592; Back to review queue</button></div>
+    <div class="muted-inline" style="margin-bottom:10px;">Matching: <strong style="color:var(--text)">${esc(label)}</strong> · Sources: ${esc(enrichSources().join(" + ") || "none")}</div>
+    <div class="manual-search-bar">
+      <input type="text" id="manual-query-input" value="${esc(state.review.query)}" placeholder="Search artist, song title, album…" autocomplete="off">
+      <button type="button" class="btn btn-primary" id="manual-search-btn" data-review-action="manual-search">Search</button>
+    </div>
+    <div id="manual-warnings"></div>
+    <div id="manual-results"><div class="muted-inline">Enter a query and press Search.</div></div>`;
+}
+
+function openManualSearch(songId, cameFromProposal, autoSearch = true) {
+  if (!songId) return;
+  state.review.targetSongId = songId;
+  state.review.mode = "manual";
+  state.review.query = buildManualQueryForSong(songId);
+  state.review.cameFromProposal = !!cameFromProposal;
+  state.review.warnings = [];
+  state.review.manualShellKey = "";
+
+  const modal = $("review-modal");
+  if (modal && modal.hidden) {
+    state.review.open = true;
+    modal.hidden = false;
+    document.body.style.overflow = "hidden";
+  }
+  renderReviewModal(true);
+  const inp = $("manual-query-input");
+  if (inp) inp.focus();
+  if (autoSearch) runManualSearch();
+}
+
+async function runManualSearch() {
+  const inp = $("manual-query-input");
+  if (inp) state.review.query = inp.value.trim();
+  const query = state.review.query;
+  const resBox = $("manual-results");
+  if (!resBox) return;
+  if (!query) {
+    resBox.innerHTML = `<div class="form-error">Enter a search query first.</div>`;
+    return;
+  }
+
+  const sources = enrichSources();
+  if (!sources.length) {
+    resBox.innerHTML = `<div class="form-error">Select Deezer or MusicBrainz in the Enrich card first.</div>`;
+    return;
+  }
+
+  const searchBtn = $("manual-search-btn");
+  if (searchBtn) searchBtn.disabled = true;
+  resBox.innerHTML = `<div class="muted-inline">Searching ${esc(sources.join(" & "))}…</div>`;
+  const warnBox = $("manual-warnings");
+  if (warnBox) warnBox.innerHTML = "";
+
+  try {
+    const data = await api("/api/v1/enrich/search", {
+      method: "POST",
+      body: { query, sources, limit: 10 },
+    });
+    const candidates = data.candidates || [];
+    if (warnBox && data.warnings && data.warnings.length) {
+      warnBox.innerHTML = `<div class="form-error">${data.warnings.map((w) => esc(w)).join("<br>")}</div>`;
+    }
+    if (!candidates.length) {
+      resBox.innerHTML = `<div class="empty">No candidates found — try a shorter or different query.</div>`;
+      return;
+    }
+    resBox.innerHTML = candidates.map((c) => {
+      const initial = esc(((c.title || "?").trim()[0] || "?").toUpperCase());
+      const thumb = `<div class="cand-thumb">${initial}${c.thumbnail ? `<img src="${esc(c.thumbnail)}" alt="" style="width:100%;height:100%;object-fit:cover;border-radius:7px;" onerror="this.remove()">` : ""}</div>`;
+      const subParts = [c.artist, c.album, c.year, fmtShortDur(c.duration)].filter((x) => x !== null && x !== undefined && x !== "").map(String).join(" · ");
+      const scoreTxt = c.score != null ? `${Math.round(c.score * 100)}%` : "";
+      const link = c.url && c.url.startsWith("http") ? `<a href="${esc(c.url)}" target="_blank" rel="noopener noreferrer" style="color:var(--accent);font-size:0.78rem;">View ↗</a>` : "";
+      return `
+        <div class="candidate-item">
+          ${thumb}
+          <div class="cand-info">
+            <div class="cand-meta-top">${sourceBadges([c.source])}${scoreTxt ? `<span class="muted-inline">${esc(scoreTxt)}</span>` : ""}${link}</div>
+            <div class="cand-title">${esc(c.title || "Untitled")}</div>
+            <div class="cand-sub">${esc(subParts)}</div>
+          </div>
+          <button type="button" class="btn btn-accept btn-sm" data-review-action="manual-pick" data-source="${esc(c.source)}" data-candidate="${esc(c.candidate_id)}">Use this match</button>
+        </div>`;
+    }).join("");
+  } catch (err) {
+    resBox.innerHTML = `<div class="form-error">${esc(err.message)}</div>`;
+  } finally {
+    if (searchBtn) searchBtn.disabled = false;
+  }
+}
+
+async function applyManualCandidate(source, candidateId) {
+  const sid = state.review.targetSongId;
+  if (!sid || !source || !candidateId || state.review.busyAction) return;
+  state.review.busyAction = true;
+  const resBox = $("manual-results");
+  resBox.querySelectorAll("button").forEach((b) => { b.disabled = true; });
+
+  try {
+    await api(`/api/v1/songs/${encodeURIComponent(sid)}/match`, {
+      method: "POST",
+      body: { source, candidate_id: candidateId, fetch_artwork: true },
+    });
+    await Promise.allSettled([pollProposals(), loadLibrary()]);
+    state.review.busyAction = false;
+
+    if (state.review.open) {
+      if (state.review.proposals.length > 0) {
+        state.review.mode = "proposal";
+        renderReviewModal(true);
+      } else {
+        closeReviewModal();
+      }
+    }
+  } catch (err) {
+    state.review.busyAction = false;
+    if (resBox) {
+      resBox.querySelectorAll("button").forEach((b) => { b.disabled = false; });
+      resBox.insertAdjacentHTML("afterbegin", `<div class="form-error" style="margin-bottom:10px;">${esc(err.message)}</div>`);
+    }
+  }
+}
+
 // Non-overlapping adaptive polling: 1s while downloads/enrichment are active, 4s when idle.
 // Polls only read job status — they never start enrichment jobs.
 async function pollTick() {
-  await Promise.allSettled([pollJobs(), pollEnrich()]);
-  const busy = state.activeDownloadJobs > 0 || state.activeEnrichJobs > 0;
+  await Promise.allSettled([pollJobs(), pollEnrich(), pollProposals()]);
+  const busy = state.activeDownloadJobs > 0 || state.activeEnrichJobs > 0 || state.review.open;
   state.jobsTimer = setTimeout(pollTick, busy ? 1000 : 4000);
 }
 
