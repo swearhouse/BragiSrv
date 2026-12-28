@@ -272,6 +272,8 @@ def test_index_and_config(client, settings):
     assert b"/static/app.js?v=" in r.data
     assert b"/static/style.css?v=" in r.data
     assert b'id="metadata-modal"' in r.data
+    assert b'id="library-status-filter"' in r.data
+    assert b'value="matched"' in r.data and b'value="unmatched"' in r.data and b'value="ignored"' in r.data
     # Template auto-reload prevents stale cached HTML on a running server.
     assert client.application.config["TEMPLATES_AUTO_RELOAD"] is True
 
@@ -503,6 +505,9 @@ def test_library_listing_filters_and_sorts(client, settings):
     assert len(paths) == 3
     assert data["count"] == 3
     assert data["total_size"] == 2 + 4 + 5
+    # Every entry always includes boolean status fields (even files not indexed in sidecar store).
+    for f in data["files"]:
+        assert f["matched"] is False and f["enrich_ignored"] is False
 
 
 def test_media_serving_and_traversal_protection(client, settings):

@@ -152,12 +152,21 @@
           </div>
           <button id="refresh-library" class="btn btn-ghost btn-sm" type="button">&#8635; Refresh</button>
         </div>
-        <div class="search-box">
+        <div class="library-toolbar">
+          <label for="library-status-filter" class="sr-only">Filter by match status</label>
+          <select id="library-status-filter" title="Filter tracks by match status">
+            <option value="all" id="lib-opt-all">All tracks</option>
+            <option value="matched" id="lib-opt-matched">Matched</option>
+            <option value="unmatched" id="lib-opt-unmatched">Not matched yet</option>
+            <option value="ignored" id="lib-opt-ignored">Ignored</option>
+          </select>
+          <div class="search-box">
           <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
             <circle cx="11" cy="11" r="7" fill="none" stroke="currentColor" stroke-width="2"/>
             <path d="m20 20-3.8-3.8" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
           </svg>
           <input type="search" id="library-filter" placeholder="Filter by title or filename&hellip;" autocomplete="off">
+          </div>
         </div>
         <div id="library-list" class="library-list"></div>
       </section>

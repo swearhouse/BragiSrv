@@ -228,6 +228,8 @@ def create_app(
                 f["id"] = ids_by_path[f["path"]]
         # Attach human-readable title/artist from sidecar metadata when available.
         for f in files:
+            f["matched"] = False
+            f["enrich_ignored"] = False
             sid = f.get("id")
             if sid:
                 try:

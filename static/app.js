@@ -17,6 +17,7 @@ const state = {
   activeEnrichJobs: 0,
   activeEnrichSongIds: new Set(),
   metadataModal: { open: false, song: null, tab: "overview", confirmingDelete: false, deleting: false },
+  libraryStatusFilter: "all",
   pollInFlight: {},
   activeEnrichJobObj: null,
   review: {
@@ -342,18 +343,50 @@ async function loadLibrary() {
 }
 
 function renderLibrary() {
+  const statusFilter = state.libraryStatusFilter || "all";
+  const sel = $("library-status-filter");
+  if (sel && sel.value !== statusFilter) sel.value = statusFilter;
+
+  // Live counts in dropdown option labels (update textContent only so select never resets).
+  const allFiles = state.allFiles || [];
+  const cMatched = allFiles.filter((f) => f.matched).length;
+  const cIgnored = allFiles.filter((f) => f.enrich_ignored).length;
+  const cUnmatched = allFiles.filter((f) => !f.matched && !f.enrich_ignored).length;
+  const labelMap = {
+    "lib-opt-all": `All tracks (${allFiles.length})`,
+    "lib-opt-matched": `Matched (${cMatched})`,
+    "lib-opt-unmatched": `Not matched yet (${cUnmatched})`,
+    "lib-opt-ignored": `Ignored (${cIgnored})`,
+  };
+  for (const [id, text] of Object.entries(labelMap)) {
+    const opt = $(id);
+    if (opt && opt.textContent !== text) opt.textContent = text;
+  }
+
+  // 1) Filter by status bucket (mutually exclusive buckets except matched which can also have been matched earlier).
+  const byStatus = allFiles.filter((f) => {
+    if (statusFilter === "matched") return !!f.matched;
+    if (statusFilter === "ignored") return !!f.enrich_ignored;
+    if (statusFilter === "unmatched") return !f.matched && !f.enrich_ignored;
+    return true; // all
+  });
+
+  // 2) Combine with text filter box.
   const query = $("library-filter").value.trim().toLowerCase();
   const filtered = query
-    ? state.allFiles.filter((f) =>
+    ? byStatus.filter((f) =>
         f.path.toLowerCase().includes(query) ||
         String(f.title || "").toLowerCase().includes(query) ||
         String(f.artist || "").toLowerCase().includes(query)
       )
-    : state.allFiles;
+    : byStatus;
 
+  const anyFilter = Boolean(query) || statusFilter !== "all";
   const summary = $("library-summary");
-  const filterNote = query ? ` of ${state.allFiles.length}` : "";
-  summary.textContent = `${filtered.length}${filterNote} track${state.allFiles.length === 1 && !query ? "" : "s"} · ${formatBytes(state.totalSize)} total`;
+  const filterNote = anyFilter ? ` of ${allFiles.length}` : "";
+  const shownSize = anyFilter ? filtered.reduce((acc, f) => acc + (Number(f.size) || 0), 0) : state.totalSize;
+  const noun = (allFiles.length === 1 && !anyFilter) ? "track" : "tracks";
+  summary.textContent = `${filtered.length}${filterNote} ${noun} · ${formatBytes(shownSize)}${anyFilter ? " shown" : " total"}`;
 
   const container = $("library-list");
   if (!filtered.length) {
@@ -529,6 +562,20 @@ function bindEvents() {
   });
 
   on("library-filter", "input", renderLibrary);
+
+  // Status filter dropdown (All / Matched / Not matched yet / Ignored).
+  try {
+    const saved = localStorage.getItem("bragi_lib_status_filter");
+    if (saved && ["all", "matched", "unmatched", "ignored"].includes(saved)) {
+      state.libraryStatusFilter = saved;
+      if ($("library-status-filter")) $("library-status-filter").value = saved;
+    }
+  } catch (_err) {}
+  on("library-status-filter", "change", (ev) => {
+    state.libraryStatusFilter = ev.target.value;
+    try { localStorage.setItem("bragi_lib_status_filter", state.libraryStatusFilter); } catch (_e) {}
+    renderLibrary();
+  });
 
   const audio = $("audio-player");
   if (audio) {
