@@ -941,6 +941,28 @@ function sourceBadges(sources) {
   return (sources || []).map((s) => `<span class="source-badge ${esc(s)}">${esc(s)}</span>`).join(" ");
 }
 
+// Formatting helpers used by Review / manual match views (kept local to app.js so
+// they never depend on the metadata modal IIFE scope).
+function metaRow(label, html) {
+  if (html === null || html === undefined || html === "") return "";
+  return `<div class="meta-row"><span class="meta-label">${esc(label)}</span><span class="meta-value">${html}</span></div>`;
+}
+
+function plain(v) {
+  if (v === null || v === undefined || v === "") return null;
+  return esc(v);
+}
+
+function chips(arr) {
+  if (!Array.isArray(arr) || !arr.length) return null;
+  return `<div class="chip-list">${arr.map((x) => `<span class="chip">${esc(x)}</span>`).join("")}</div>`;
+}
+
+function yesNo(val) {
+  if (val === null || val === undefined) return null;
+  return val ? `<span style="color:var(--green);font-weight:600;">Yes</span>` : `<span style="color:var(--muted);">No</span>`;
+}
+
 function currentProposal() {
   return state.review.proposals && state.review.proposals.length ? state.review.proposals[0] : null;
 }
@@ -1284,13 +1306,17 @@ async function runManualSearch() {
       const subParts = [c.artist, c.album, c.year, fmtShortDur(c.duration)].filter((x) => x !== null && x !== undefined && x !== "").map(String).join(" · ");
       const scoreTxt = c.score != null ? `${Math.round(c.score * 100)}%` : "";
       const link = c.url && c.url.startsWith("http") ? `<a href="${esc(c.url)}" target="_blank" rel="noopener noreferrer" style="color:var(--accent);font-size:0.78rem;">View ↗</a>` : "";
+      const genreChips = Array.isArray(c.genres) && c.genres.length
+        ? `<div class="cand-genres" title="Genres">${c.genres.map((g) => `<span class="chip">${esc(g)}</span>`).join("")}</div>`
+        : "";
       return `
-        <div class="candidate-item">
+        <div class="candidate-item" data-candidate-source="${esc(c.source)}" data-candidate-id="${esc(c.candidate_id)}">
           ${thumb}
           <div class="cand-info">
             <div class="cand-meta-top">${sourceBadges([c.source])}${scoreTxt ? `<span class="muted-inline">${esc(scoreTxt)}</span>` : ""}${link}</div>
             <div class="cand-title">${esc(c.title || "Untitled")}</div>
             <div class="cand-sub">${esc(subParts)}</div>
+            ${genreChips}
           </div>
           <button type="button" class="btn btn-accept btn-sm" data-review-action="manual-pick" data-source="${esc(c.source)}" data-candidate="${esc(c.candidate_id)}">Use this match</button>
         </div>`;

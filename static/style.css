@@ -1480,6 +1480,21 @@ body.player-open .toast {
   word-break: break-word;
 }
 
+.cand-genres {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 6px;
+}
+
+.cand-genres .chip {
+  font-size: 0.72rem;
+  padding: 1px 7px;
+  color: #d5c8f5;
+  border-color: rgba(192, 132, 252, 0.3);
+  background: rgba(192, 132, 252, 0.08);
+}
+
 .cand-meta-top {
   display: flex;
   gap: 6px;

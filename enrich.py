@@ -13,6 +13,7 @@ and bragi-catalog.json stay in sync.
 from __future__ import annotations
 
 import difflib
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import queue
@@ -63,6 +64,43 @@ def _dz_genre_names(obj: Any) -> list[str]:
                 seen.add(name.lower())
                 out.append(name)
     return out[:5]
+
+
+_MB_NON_GENRE_TAGS = {
+    "seen live", "favorites", "favourites", "favorite", "favourite", "my music",
+    "owned", "music", "songs", "tracks", "good", "great", "awesome", "love",
+    "albums i own", "to listen", "wishlist", "best of",
+}
+
+
+def _mb_search_genres(rec: dict[str, Any]) -> list[str]:
+    """Extract genres (or genre-like folksonomy tags) embedded on a MusicBrainz search result."""
+    if not isinstance(rec, dict):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+
+    raw_genres = [g for g in (rec.get("genres") or []) if isinstance(g, dict) and g.get("name")]
+    if raw_genres:
+        raw_genres.sort(key=lambda g: (-int(g.get("count") or 0), str(g["name"]).lower()))
+        for g in raw_genres:
+            n = str(g["name"]).strip()
+            if n and n.lower() not in seen:
+                seen.add(n.lower())
+                out.append(n)
+        return out[:5]
+
+    tags = [
+        t for t in (rec.get("tags") or [])
+        if isinstance(t, dict) and t.get("name") and str(t["name"]).strip().lower() not in _MB_NON_GENRE_TAGS
+    ]
+    tags.sort(key=lambda t: (-int(t.get("count") or 0), str(t["name"]).lower()))
+    for t in tags:
+        n = str(t["name"]).strip()
+        if n and n.lower() not in seen:
+            seen.add(n.lower())
+            out.append(n)
+    return out[:4]
 
 MAX_HISTORY_ENRICH_JOBS = 100
 MAX_COVER_BYTES = 15 * 1024 * 1024
@@ -1347,6 +1385,77 @@ class MetadataEnricher:
 
     # -------------------------------------------------------- manual matching
 
+    def _dz_genres_for_search_items(
+        self,
+        items: list[dict[str, Any]],
+        cancel_event: threading.Event | None,
+    ) -> list[list[str]]:
+        """Fetch Deezer album genres for manual-search rows concurrently (best-effort).
+
+        Uses direct HTTP calls in a small thread pool so album lookups for ~10 rows
+        don't serialize on dz_limiter (which holds its lock while sleeping).
+        """
+        inline_by_idx: dict[int, list[str]] = {}
+        album_by_idx: dict[int, str] = {}
+        unique_aids: list[str] = []
+        seen_aids: set[str] = set()
+
+        for idx, it in enumerate(items):
+            if not isinstance(it, dict):
+                inline_by_idx[idx] = []
+                continue
+            inline = _dz_genre_names(it) or _dz_genre_names(it.get("album"))
+            if inline:
+                inline_by_idx[idx] = inline
+                continue
+            aid = str((it.get("album") or {}).get("id") or "") if isinstance(it.get("album"), dict) else ""
+            album_by_idx[idx] = aid
+            if aid and aid not in seen_aids:
+                seen_aids.add(aid)
+                unique_aids.append(aid)
+
+        # Cap total album requests to keep search snappy.
+        unique_aids = unique_aids[:12]
+        allowed_aids = set(unique_aids)
+        by_aid: dict[str, list[str]] = {aid: [] for aid in unique_aids}
+        headers = self._dz_headers()
+
+        def fetch_one(aid: str) -> list[str]:
+            if cancel_event is not None and cancel_event.is_set():
+                return []
+            url = f"{DEEZER_BASE}/album/{urllib.parse.quote(aid, safe='')}"
+            try:
+                status, body, _ = self.http_get(url, headers, 6.0)
+            except Exception:
+                return []
+            if status != 200 or not body:
+                return []
+            try:
+                data = json.loads(body.decode("utf-8"))
+            except (ValueError, UnicodeDecodeError):
+                return []
+            if not isinstance(data, dict) or data.get("error"):
+                return []
+            return _dz_genre_names(data)
+
+        if unique_aids:
+            with ThreadPoolExecutor(max_workers=min(5, len(unique_aids))) as pool:
+                futures = {aid: pool.submit(fetch_one, aid) for aid in unique_aids}
+                for aid, fut in futures.items():
+                    try:
+                        by_aid[aid] = fut.result()
+                    except Exception:
+                        by_aid[aid] = []
+
+        out: list[list[str]] = []
+        for idx in range(len(items)):
+            if idx in inline_by_idx:
+                out.append(inline_by_idx[idx])
+                continue
+            aid = album_by_idx.get(idx, "")
+            out.append(by_aid.get(aid, []) if aid in allowed_aids else [])
+        return out
+
     def manual_search(
         self,
         query: str | None = None,
@@ -1410,6 +1519,7 @@ class MetadataEnricher:
                     data = self._fetch_json(plain_url, "deezer", cancel_event, max_retries=1)
                     items = (data or {}).get("data") or []
 
+                dz_raw_pairs: list[tuple[dict[str, Any], dict[str, Any]]] = []
                 for it in items:
                     if not isinstance(it, dict) or not it.get("id"):
                         continue
@@ -1429,8 +1539,15 @@ class MetadataEnricher:
                             "thumbnail": thumb if isinstance(thumb, str) and thumb else None,
                             "url": it.get("link") or f"https://www.deezer.com/track/{it['id']}",
                             "score": score_c(it.get("title"), dz_artist, it.get("duration")),
+                            "genres": [],
                         }
                     )
+                    dz_raw_pairs.append((candidates[-1], it))
+
+                if dz_raw_pairs:
+                    genre_lists = self._dz_genres_for_search_items([it for _, it in dz_raw_pairs], cancel_event)
+                    for (cand, _it), gl in zip(dz_raw_pairs, genre_lists):
+                        cand["genres"] = gl
             except _EnrichCancelled:
                 raise
             except Exception as exc:
@@ -1471,6 +1588,7 @@ class MetadataEnricher:
                             "thumbnail": None,
                             "url": f"https://musicbrainz.org/recording/{rec['id']}",
                             "score": sc,
+                            "genres": _mb_search_genres(rec),
                         }
                     )
             except _EnrichCancelled:
