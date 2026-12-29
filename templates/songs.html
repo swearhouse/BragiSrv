@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Songs Table — BragiSrv</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23f2b84b'/%3E%3Cpath d='M21 8v11.5a3.5 3.5 0 1 1-2-3.16V11l-7 1.8v8.7a3.5 3.5 0 1 1-2-3.16V10l11-2z' fill='%2314161d'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}?v={{ asset_version }}">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-logo" aria-hidden="true">
+        <svg viewBox="0 0 32 32" width="28" height="28">
+          <path d="M21 8v11.5a3.5 3.5 0 1 1-2-3.16V11l-7 1.8v8.7a3.5 3.5 0 1 1-2-3.16V10l11-2z" fill="currentColor"/>
+        </svg>
+      </div>
+      <div>
+        <h1>BragiSrv</h1>
+        <p>Songs Metadata Table</p>
+      </div>
+    </div>
+    <nav class="app-nav" aria-label="Main navigation">
+      <a href="/" class="nav-link">Library &amp; Download</a>
+      <a href="/playlists" class="nav-link">Playlists</a>
+      <a href="/songs" class="nav-link active">Songs table</a>
+    </nav>
+    <div class="status-pills">
+      <span id="songs-dir-pill" class="pill" title="Music share directory">Loading…</span>
+      <span id="songs-count-pill" class="pill ok">0 songs</span>
+    </div>
+  </header>
+
+  <main class="songs-page-layout">
+    <section class="card songs-table-card">
+      <div class="songs-toolbar">
+        <input type="search" id="st-search" placeholder="Search title, artist, album, tags, genres, ISRC, filename…" autocomplete="off" aria-label="Search songs">
+
+        <select id="st-status" title="Filter by enrichment status" aria-label="Filter by status">
+          <option value="all">All statuses</option>
+          <option value="matched">Matched</option>
+          <option value="unmatched">Not matched yet</option>
+          <option value="ignored">Ignored</option>
+          <option value="favorite">Favorites</option>
+        </select>
+
+        <select id="st-playlist" title="Filter by playlist membership" aria-label="Filter by playlist">
+          <option value="">All playlists</option>
+        </select>
+
+        <div class="st-toolbar-spacer"></div>
+
+        <button type="button" id="st-reload-btn" class="btn btn-ghost btn-sm" title="Reload song metadata from server">&#8635; Reload</button>
+
+        <div class="st-col-picker-wrap" id="st-col-picker-wrap">
+          <button type="button" id="st-columns-btn" class="btn btn-outline-accent btn-sm" aria-expanded="false" aria-controls="st-columns-panel" title="Choose which metadata columns are shown">
+            Columns (<span id="st-col-count">0</span>) &#9662;
+          </button>
+          <div id="st-columns-panel" class="st-col-panel" hidden>
+            <div class="st-col-panel-head">
+              <div class="st-col-panel-title">
+                <span>Table columns</span>
+                <span id="st-col-panel-count" class="muted-inline"></span>
+              </div>
+              <div class="st-col-presets">
+                <button type="button" id="st-cols-default" class="btn btn-outline-accent btn-sm">Default</button>
+                <button type="button" id="st-cols-all" class="btn btn-ghost btn-sm">Select all</button>
+                <button type="button" id="st-cols-none" class="btn btn-ghost btn-sm">Clear all</button>
+              </div>
+            </div>
+            <div id="st-col-list" class="st-col-list"></div>
+            <div class="st-col-panel-foot">Choices are saved automatically in this browser.</div>
+          </div>
+        </div>
+      </div>
+
+      <div id="st-error" class="form-error st-error" hidden></div>
+
+      <div class="st-subbar">
+        <span id="st-showing-label">Loading songs…</span>
+        <span>Click a header to sort &middot; Click a title for metadata &middot; Click &#9654; to listen</span>
+      </div>
+
+      <div class="st-table-wrap" id="st-table-wrap">
+        <table class="st-table" id="songs-table">
+          <thead id="st-thead"></thead>
+          <tbody id="st-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <!-- Bottom audio player -->
+  <div id="st-player-bar" class="player-bar" hidden>
+    <div class="player-info">
+      <div id="st-player-title" class="player-title"></div>
+      <div id="st-player-sub" class="player-sub">Now playing</div>
+    </div>
+    <audio id="st-audio" controls preload="none" style="flex:2;max-width:700px;"></audio>
+    <div style="display:flex;gap:6px;align-items:center;">
+      <button type="button" id="st-prev-btn" class="btn btn-ghost btn-sm" title="Previous track">&#9198;</button>
+      <button type="button" id="st-next-btn" class="btn btn-ghost btn-sm" title="Next track">&#9197;</button>
+      <button type="button" id="st-close-player" class="btn btn-ghost btn-icon" title="Stop playback" aria-label="Stop playback">&#10005;</button>
+    </div>
+  </div>
+
+  {% include "_metadata_modal.html" %}
+
+  <script src="{{ url_for('static', filename='metadata-modal.js') }}?v={{ asset_version }}"></script>
+  <script src="{{ url_for('static', filename='songs-table.js') }}?v={{ asset_version }}"></script>
+</body>
+</html>

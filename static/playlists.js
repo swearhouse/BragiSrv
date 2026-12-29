@@ -172,7 +172,7 @@ function otherPlaylistsHtml(songId, excludePlId) {
   }
   if (!names.length) return "";
   const short = names.slice(0, 2).join(", ") + (names.length > 2 ? ` +${names.length - 2}` : "");
-  return `<br><span class="also-in" title="Also in playlists: ${esc(names.join(", "))}">Also in: ${esc(short)}</span>`;
+  return `<span class="also-in" title="Also in playlists: ${esc(names.join(", "))}">Also in: ${esc(short)}</span>`;
 }
 
 function renderDetail() {
@@ -260,8 +260,7 @@ function renderDetail() {
         <input type="checkbox" class="pd-check" data-idx="${idx}" ${checked} aria-label="Select ${esc(title)}">
         <div class="pd-info">
           <div class="pd-title" title="${esc(s && s.audio ? s.audio.path : title)}">${s && s.audio ? `<button type="button" class="track-title-btn" data-info-path="${esc(s.audio.path)}">${esc(title)}</button>` : esc(title)}</div>
-          <div class="pd-sub">${artist ? esc(artist) + (dur ? " · " + esc(dur) : "") : (missing ? "File not currently on share" : esc(dur))}</div>
-          ${s ? otherPlaylistsHtml(s.id, pl.id) : ""}
+          <div class="pd-sub" title="${esc([artist, dur].filter(Boolean).join(" · "))}"><span class="pd-sub-text">${artist ? esc(artist) + (dur ? " · " + esc(dur) : "") : (missing ? "File not currently on share" : esc(dur))}</span>${s ? otherPlaylistsHtml(s.id, pl.id) : ""}</div>
         </div>
         <div class="pd-row-btns">
           <button type="button" class="icon-mini play" data-play-song="${esc(t.song_id)}" title="Play from this song" ${missing ? "disabled" : ""}>&#9654;</button>
@@ -358,8 +357,7 @@ function renderPicker() {
         <input type="checkbox" class="pick-check" data-sid="${esc(s.id)}" ${checked} ${already ? "disabled" : ""} aria-label="Select ${esc(s.title || s.id)}">
         <div class="pick-info">
           <div class="pd-title"><button type="button" class="track-title-btn" title="Click to view metadata — ${esc(s.title || s.audio.filename)}" data-info-path="${esc(s.audio.path)}">${esc(s.title || s.audio.filename)}</button></div>
-          <div class="pd-sub">${esc([s.artist, dur].filter(Boolean).join(" · "))}</div>
-          ${already ? `<span class="in-pl-chip">In playlist ✓</span>` : ""}${extraBadges}
+          <div class="pd-sub" title="${esc([s.artist, dur].filter(Boolean).join(" · "))}"><span class="pd-sub-text">${esc([s.artist, dur].filter(Boolean).join(" · "))}</span>${already ? `<span class="in-pl-chip">In playlist ✓</span>` : ""}${extraBadges}</div>
         </div>
       </div>`;
   }).join("");

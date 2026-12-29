@@ -267,11 +267,20 @@ Open **`/playlists`** (or click **Playlists** in the top navigation bar on the L
   - **▶ Preview button on every row** (including already-added songs) plays that song in the bottom player without selecting its checkbox — clicking again pauses/resumes, and **next / prev** (plus auto-advance) steps through the songs currently visible in the Add songs list.
   - **Every matching song is rendered** (no 200-row cap). Clicking a **song name** opens the exact same metadata pop-up as the Library page (Overview / Raw JSON, Copy JSON, Ignore toggle, and **Delete…** to permanently delete the MP3 + its `.json` sidecar and remove it from playlists & disk).
   - Per-song checkboxes (selections stay selected while you change search terms!) + **Select visible** + **Add selected (N)**.
-  - **Add all visible (M)** one-click bulk add of all matching new songs (even beyond the 200 rows rendered on screen).
+  - **Add all visible (M)** one-click bulk add of all matching new songs currently visible in the picker.
   - Songs already in the playlist are shown dimmed with an `In playlist ✓` chip when viewing `All songs`.
+  - All picker rows share a **uniform single-line height** (the `In playlist ✓` / `Also in: …` badges sit inline on the artist/duration line with ellipsis so they never wrap rows to different heights).
 - **Bulk remove songs:** middle tracklist has per-track checkboxes + **Select visible** + **Remove selected**, **Remove all visible (N)** (with confirmation), or per-row `✕` — all done in one atomic tracklist update. **MP3 files are never deleted by playlist operations.**
 - **Many-to-many support:** the same song can belong to any number of playlists at different positions. Rows show **`Also in: <other playlists>`** badges so you can see shared memberships at a glance.
 - **Reorder & playback:** `↑` / `↓` buttons reorder tracks (saved via `PUT /api/v1/playlists/<id>/songs`), and **Play all** or per-track `▶` plays the playlist in the bottom audio player with previous/next buttons and auto-advance.
+
+## Songs metadata table (`/songs`)
+
+Open **`/songs`** (or click **Songs table** in the top navigation bar) to browse every song on the music share and its metadata in one sortable table.
+
+- **Choose columns:** click **Columns (N) ▾** to show/hide any of ~45 metadata columns (grouped into Track, Status & library, Audio & file, Source & IDs), with **Default**, **Select all**, and **Clear all** presets. Selections persist in the browser via `localStorage`.
+- **Sort & filter:** click any column header to sort ascending/descending (empty values stay last); filter live with the text search box, status dropdown (`All statuses`, `Matched`, `Not matched yet`, `Ignored`, `Favorites`) or playlist dropdown. Shows all matching rows (no row-count cap).
+- **Metadata pop-up & playback:** click a **title** to open the shared metadata modal (with Ignore and Delete); click **`▶`** on any row to play in the bottom player (steps through the filtered/sorted table with prev/next and auto-advance).
 
 ## Metadata, playlists & building an external player app
 

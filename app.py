@@ -85,7 +85,7 @@ def create_app(
             static_dir = Path(app.static_folder or "static")
             version = int(max(
                 (static_dir / name).stat().st_mtime
-                for name in ("app.js", "playlists.js", "metadata-modal.js", "style.css")
+                for name in ("app.js", "playlists.js", "songs-table.js", "metadata-modal.js", "style.css")
                 if (static_dir / name).exists()
             ))
         except OSError:
@@ -143,6 +143,10 @@ def create_app(
     @app.get("/playlists")
     def playlists_page():
         return render_template("playlists.html")
+
+    @app.get("/songs")
+    def songs_table_page():
+        return render_template("songs.html")
 
     @app.get("/healthz")
     def healthz():
