@@ -1,7 +1,7 @@
 """Online metadata enrichment via Deezer and MusicBrainz.
 
 Combines two free sources without requiring API keys:
-- Deezer public API (https://api.deezer.com): ISRC, album link, track/disc numbers,
+- Deezer public API (https://api.deezer.com): ISRC, album link, track/disc numbers, album genres (fallback),
   release date, BPM, cover art (1000x1000), artist IDs.
 - MusicBrainz WS2 (https://musicbrainz.org/ws/2): canonical recording metadata,
   MusicBrainz IDs, genres, release info (strict ~1 request/sec rate limit).
@@ -42,6 +42,28 @@ DEEZER_BASE = "https://api.deezer.com"
 MUSICBRAINZ_BASE = "https://musicbrainz.org/ws/2"
 DEFAULT_MB_USER_AGENT = "BragiSrv/1.0 (https://bragisrv.local; contact@bragisrv.local)"
 SUPPORTED_ENRICH_SOURCES = ("deezer", "musicbrainz")
+
+
+def _dz_genre_names(obj: Any) -> list[str]:
+    """Extract clean genre names from a Deezer album/track object (genres.data)."""
+    if not isinstance(obj, dict):
+        return []
+    genres_obj = obj.get("genres")
+    if not isinstance(genres_obj, dict):
+        return []
+    data = genres_obj.get("data")
+    if not isinstance(data, list):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for g in data:
+        if isinstance(g, dict) and g.get("name"):
+            name = str(g["name"]).strip()
+            if name and name.lower() not in ("unknown", "unknown genre") and name.lower() not in seen:
+                seen.add(name.lower())
+                out.append(name)
+    return out[:5]
+
 MAX_HISTORY_ENRICH_JOBS = 100
 MAX_COVER_BYTES = 15 * 1024 * 1024
 
@@ -812,7 +834,9 @@ class MetadataEnricher:
         cand_artists = contribs or ([a_obj.get("name")] if a_obj.get("name") else [])
         fin_sc, fin_parts = self._score_hyp_candidate(best_hyp, chosen_full.get("title"), cand_artists, chosen_full.get("duration"), expected_duration, strict_title=apply_mode)
 
-        return self._normalize_deezer(chosen_full), fin_sc, fin_parts, kind, queries_tried
+        dz_info = self._normalize_deezer(chosen_full)
+        dz_info["genres"] = self._deezer_album_genres(chosen_full, cancel_event)
+        return dz_info, fin_sc, fin_parts, kind, queries_tried
 
     def _smart_mb_text_lookup(
         self,
@@ -1482,6 +1506,7 @@ class MetadataEnricher:
             if not isinstance(full, dict) or not full.get("id"):
                 raise LibraryNotFoundError(f"Deezer track not found: {cid}")
             dz_info = self._normalize_deezer(full)
+            dz_info["genres"] = self._deezer_album_genres(full, None)
             patch, cover_url = self._build_patch(song, dz_info, None, overwrite=True)
             if cover_url and fetch_artwork:
                 cover_urls.append(cover_url)
@@ -1686,7 +1711,9 @@ class MetadataEnricher:
 
         finalists.sort(key=finalist_rank)
         _date_str, best_score, best_parts, chosen_full = finalists[0]
-        return self._normalize_deezer(chosen_full), best_score, best_parts
+        dz_info = self._normalize_deezer(chosen_full)
+        dz_info["genres"] = self._deezer_album_genres(chosen_full, cancel_event)
+        return dz_info, best_score, best_parts
 
     @staticmethod
     def _compilation_penalty(album_title: str) -> float:
@@ -1698,6 +1725,23 @@ class MetadataEnricher:
         if re.search(r"\bnow \d+\b", norm):
             pen += 1.0
         return pen
+
+    def _deezer_album_genres(self, full: dict[str, Any], cancel_event: threading.Event | None) -> list[str]:
+        """Fetch Deezer genres for a track's album (best-effort, never breaks a match)."""
+        inline = _dz_genre_names(full) or _dz_genre_names(full.get("album"))
+        if inline:
+            return inline
+        album_id = (full.get("album") or {}).get("id") if isinstance(full.get("album"), dict) else None
+        if not album_id:
+            return []
+        url = f"{DEEZER_BASE}/album/{urllib.parse.quote(str(album_id), safe='')}"
+        try:
+            album = self._fetch_json(url, "deezer", cancel_event, max_retries=0)
+        except _EnrichCancelled:
+            raise
+        except Exception:
+            return []
+        return _dz_genre_names(album)
 
     @staticmethod
     def _normalize_deezer(full: dict[str, Any]) -> dict[str, Any]:
@@ -1743,6 +1787,7 @@ class MetadataEnricher:
             "track_number": full.get("track_position") if isinstance(full.get("track_position"), int) and full["track_position"] > 0 else None,
             "disc_number": full.get("disk_number") if isinstance(full.get("disk_number"), int) and full["disk_number"] > 0 else None,
             "release_date": normalize_upload_date(full.get("release_date")),
+            "genres": _dz_genre_names(full) or _dz_genre_names(album_obj),
             "isrc": full.get("isrc") or None,
             "bpm": round(float(bpm), 2) if bpm is not None else None,
             "external_ids": ext_ids,
@@ -2080,11 +2125,15 @@ class MetadataEnricher:
         if should_set_scalar("disc_number", dz_disc):
             patch["disc_number"] = dz_disc
 
-        # Genres: MusicBrainz genres; upgrade if empty or only YouTube's generic "Music".
+        # Genres: prefer MusicBrainz genres when present; fall back to Deezer's album genres
+        # (used directly on Deezer-only searches and when MusicBrainz has none).
+        # Upgrade if current genres are empty or only YouTube's generic "Music".
         mb_genres = (mb or {}).get("genres") or []
+        dz_genres = (dz or {}).get("genres") or []
+        genres_val = mb_genres or dz_genres
         cur_genres = [str(g).lower() for g in (current_val("genres") or [])]
-        if mb_genres and (overwrite or not cur_genres or set(cur_genres) == {"music"}):
-            patch["genres"] = mb_genres
+        if genres_val and (overwrite or not cur_genres or set(cur_genres) == {"music"}):
+            patch["genres"] = genres_val
 
         # Release date: prefer MusicBrainz canonical release / first-release date, else Deezer.
         release_date = (mb or {}).get("release_date") or (dz or {}).get("release_date")
