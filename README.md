@@ -149,6 +149,7 @@ By default BragiSrv runs on `http://0.0.0.0:8080` using the **waitress** WSGI se
 | `SYNC_ID3` | `1` (`true`) | Write metadata edits back into MP3 ID3 tags as well as sidecars. |
 | `YTDLP_JS_RUNTIMES` | auto-detected (`deno`, `node`, `bun`) | Comma-separated JS runtimes for YouTube challenges, or `none` to disable. |
 | `YTDLP_REMOTE_COMPONENTS` | `ejs:github` | Comma-separated yt-dlp remote components (lets Node fetch its EJS solver script; set `""` to disable). |
+| `CORS_ALLOWED_ORIGINS` | unset (CORS off) | Initial comma-separated CORS origins on first start (overridden once saved via `/options` or `PUT /api/v1/options`). |
 
 > **JavaScript runtime for YouTube (yt-dlp 2026+):** modern YouTube player extraction requires a JS runtime (**Deno >= 2.3** or **Node >= 22**) to solve YouTube's signature/`n` challenges and avoid missing formats. BragiSrv auto-detects `deno` / `node` on `PATH`. The Docker image bundles Deno automatically. On Windows/PC, Node 22+ or Deno on PATH is used automatically; Node's EJS solver script is fetched once from GitHub and cached (disable via `YTDLP_REMOTE_COMPONENTS=""` if you prefer offline-only).
 
@@ -293,6 +294,17 @@ Open any song's **metadata pop-up** (click its title on Library `/`, Playlists `
 - **Same filename:** saved in place with the same filename when the extension matches; if you choose a different format (e.g. `.mp3` → `.m4a`), it saves alongside as `<name>.m4a`, moves the sidecar and removes the old audio file, updating `audio.path` while keeping `song.id`.
 - Shows live progress, **Cancel** support, old → new bitrate on completion, and an inline player to listen immediately. Closing the pop-up keeps the download running in the background (also visible in the Library Download queue on `/`).
 - API: `POST /api/v1/songs/<song_id>/replace-audio` with `{"url": ..., "format": "mp3", "quality": "320"}` (`202` + job object) and `GET /api/jobs/<job_id>` for status polling.
+
+## Options page (`/options`)
+
+Click **Options** in the top navigation bar (or open **`/options`**) to configure server options. More options will be added here as cards over time.
+
+- **Storage & live apply:** options are stored atomically on the music share at **`.bragisrv/options.json`** (so they survive restarts and Docker rebuilds) and applied **immediately — no server restart needed**.
+- **API & CORS origins (first option):** lets browser apps on other origins (for example a web player at `http://192.168.68.50:5173` or `https://player.example.com`) call BragiSrv's HTTP API and stream audio via `fetch()` directly.
+  - CORS is **off by default** (empty list) so cross-origin browser requests are blocked unless allowed. Native apps and non-browser scripts are unaffected by CORS.
+  - Type/paste one or more origins (`http://host[:port]` or `https://host`, trailing slashes stripped automatically; also supports pasting comma/newline-separated lists) and click **Save CORS settings** (or `Ctrl+S`).
+  - Quick buttons: **+ This site's origin**, **Allow all (`*`)** (permits any origin), **Clear list** (disables CORS again).
+  - API endpoints: `GET /api/v1/options` and `PUT`/`PATCH /api/v1/options` with `{"cors_origins": ["http://host:port"]}` (`"cors_origins": "*"` or `["*"]` for wildcard). `CORS_ALLOWED_ORIGINS` env var sets the initial default before any option file is saved.
 
 ## Metadata, playlists & building an external player app
 

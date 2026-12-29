@@ -22,6 +22,7 @@ from downloader import (
 from enrich import EnrichConflictError, MetadataEnricher
 from library import LibraryNotFoundError, LibraryStore, ScanInProgressError
 from metadata import SCHEMA_VERSION
+from options_store import OptionsStore
 
 MAX_REQUEST_BYTES = 4 * 1024 * 1024  # 4 MiB: allows bulk tracklist updates & custom metadata.
 SCHEMA_FILES = {"song.schema.json", "playlist.schema.json", "catalog.schema.json"}
@@ -74,6 +75,8 @@ def create_app(
     app.extensions["settings"] = settings
     app.extensions["library_store"] = store
     app.extensions["enricher"] = enricher
+    options_store = OptionsStore(settings.music_dir)
+    app.extensions["options_store"] = options_store
 
     schemas_dir = Path(__file__).resolve().parent / "schemas"
 
@@ -85,7 +88,7 @@ def create_app(
             static_dir = Path(app.static_folder or "static")
             version = int(max(
                 (static_dir / name).stat().st_mtime
-                for name in ("app.js", "playlists.js", "songs-table.js", "metadata-modal.js", "manual-match.js", "style.css")
+                for name in ("app.js", "playlists.js", "songs-table.js", "metadata-modal.js", "manual-match.js", "options-page.js", "style.css")
                 if (static_dir / name).exists()
             ))
         except OSError:
@@ -147,6 +150,66 @@ def create_app(
     @app.get("/songs")
     def songs_table_page():
         return render_template("songs.html")
+
+    @app.get("/options")
+    def options_page():
+        return render_template("options.html")
+
+    # ---------------------------------------------------------- CORS headers
+
+    @app.after_request
+    def _apply_cors_headers(resp):
+        origin = request.headers.get("Origin")
+        if not origin:
+            return resp
+        allowed = options_store.cors_origins()
+        if not allowed:
+            return resp
+
+        if "*" in allowed:
+            matched: str | None = "*"
+        else:
+            origin_norm = origin.rstrip("/").lower()
+            matched = None
+            for entry in allowed:
+                if entry.lower() == origin_norm:
+                    # Echo exact Origin header value so browsers match it.
+                    matched = origin
+                    break
+        if matched is None:
+            return resp
+
+        resp.headers["Access-Control-Allow-Origin"] = matched
+        if matched != "*":
+            vary = resp.headers.get("Vary")
+            if not vary:
+                resp.headers["Vary"] = "Origin"
+            elif "origin" not in vary.lower():
+                resp.headers["Vary"] = f"{vary}, Origin"
+
+        if request.method == "OPTIONS":
+            resp.headers["Access-Control-Allow-Methods"] = "GET, POST, PATCH, PUT, DELETE, OPTIONS"
+            req_headers = request.headers.get("Access-Control-Request-Headers")
+            resp.headers["Access-Control-Allow-Headers"] = req_headers or "Content-Type, Authorization, Range"
+            resp.headers["Access-Control-Max-Age"] = "600"
+
+        resp.headers["Access-Control-Expose-Headers"] = "Content-Length, Content-Range, Accept-Ranges, Content-Type"
+        return resp
+
+    @app.get("/api/v1/options")
+    def api_v1_get_options():
+        return jsonify(options_store.get())
+
+    @app.route("/api/v1/options", methods=["PUT", "PATCH"])
+    def api_v1_update_options():
+        payload = request.get_json(silent=True)
+        if not isinstance(payload, dict):
+            return jsonify({"error": "Expected a JSON object."}), 400
+        try:
+            updated = options_store.update(payload)
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        return jsonify(updated)
 
     @app.get("/healthz")
     def healthz():

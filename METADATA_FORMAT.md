@@ -352,6 +352,7 @@ Base URL is `http://<server>:<port>` (default port `8080`).
 | `GET /api/v1/catalog` | Full catalog snapshot `{schema_version, kind, generated_at, songs: [...], playlists: [...]}` (songs include `stream_url`) |
 | `POST /api/v1/library/scan` | Rescan share. Optional body `{"reload_tags": true}` to re-import embedded ID3 tags over sidecar values. Returns stats. |
 | `GET /api/v1/library/status` | Scan state, song/playlist counts, file locations |
+| `GET /api/v1/options` · `PUT`/`PATCH /api/v1/options` | Server options (stored in `.bragisrv/options.json`). Currently `cors_origins`: list of allowed CORS origin strings (`*` for any) or string list to update. |
 
 ### Songs
 
@@ -390,6 +391,8 @@ All playlist create/update/membership endpoints return the **canonical Playlist 
 | `DELETE /api/v1/playlists/<playlist_id>/songs/<song_id>` | | Remove song from this playlist (other playlists unaffected), reindex positions. |
 
 Errors return JSON `{"error": "human readable message"}` with HTTP status `400` (invalid value/unknown `song_id` in body), `404` (unknown song/playlist ID in path), or `409` (scan already running).
+
+**CORS for browser-based client apps:** by default no `Access-Control-Allow-Origin` headers are sent (same-origin and native apps are unaffected). Configure allowed origins on **`/options`** (or via `PUT /api/v1/options` / `CORS_ALLOWED_ORIGINS` env var). Changes apply live without restarting: matching origins receive `Access-Control-Allow-Origin` (plus `Vary: Origin`) on API/media/schema responses including error responses, CORS preflight `OPTIONS` responses (mirroring `Access-Control-Request-Headers` and allowing `GET, POST, PATCH, PUT, DELETE, OPTIONS`), and `Access-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges, Content-Type` so audio seeking works cross-origin.
 
 ### Metadata enrichment (`extra.enrichment`) and enrichment endpoints
 

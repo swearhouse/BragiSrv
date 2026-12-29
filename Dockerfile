@@ -28,7 +28,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY app.py downloader.py metadata.py tags_io.py library.py enrich.py title_parser.py ./
+COPY app.py downloader.py metadata.py tags_io.py library.py enrich.py title_parser.py options_store.py ./
 COPY templates ./templates
 COPY static ./static
 COPY schemas ./schemas

@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Options — BragiSrv</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23f2b84b'/%3E%3Cpath d='M21 8v11.5a3.5 3.5 0 1 1-2-3.16V11l-7 1.8v8.7a3.5 3.5 0 1 1-2-3.16V10l11-2z' fill='%2314161d'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}?v={{ asset_version }}">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-logo" aria-hidden="true">
+        <svg viewBox="0 0 32 32" width="28" height="28">
+          <path d="M21 8v11.5a3.5 3.5 0 1 1-2-3.16V11l-7 1.8v8.7a3.5 3.5 0 1 1-2-3.16V10l11-2z" fill="currentColor"/>
+        </svg>
+      </div>
+      <div>
+        <h1>BragiSrv</h1>
+        <p>Server Options</p>
+      </div>
+    </div>
+    <nav class="app-nav" aria-label="Main navigation">
+      <a href="/" class="nav-link">Library &amp; Download</a>
+      <a href="/playlists" class="nav-link">Playlists</a>
+      <a href="/songs" class="nav-link">Songs table</a>
+      <a href="/options" class="nav-link active">Options</a>
+    </nav>
+    <div class="status-pills">
+      <span id="opt-dir-pill" class="pill" title="Music share directory">Loading…</span>
+      <span id="opt-save-pill" class="pill ok">Saved</span>
+    </div>
+  </header>
+
+  <main class="options-layout">
+    <div class="options-intro">
+      <h2>Options</h2>
+      <p class="muted">Server settings are saved on the music share in <code>.bragisrv/options.json</code> and applied immediately — no server restart needed. New options will be added here as additional cards.</p>
+    </div>
+
+    <div class="options-grid">
+      <section class="card option-card" id="cors-option-card">
+        <div class="card-header">
+          <div>
+            <h2 style="margin-bottom:4px;">API &amp; CORS origins</h2>
+            <p class="muted" style="margin:0;font-size:0.84rem;">Allow browser-based apps hosted on other origins to call this server's API and stream audio.</p>
+          </div>
+          <span id="cors-status-badge" class="st-badge st-unmatched">CORS disabled</span>
+        </div>
+
+        <div class="option-body">
+          <p class="option-desc muted-inline">
+            Native apps, scripts, and same-origin pages don't need CORS. Browser web apps running on another origin
+            (for example <code>http://192.168.68.50:5173</code> or <code>https://player.example.com</code>) must have their exact origin listed here.
+          </p>
+
+          <label for="cors-add-input" class="option-label">Add CORS origin(s)</label>
+          <div class="cors-add-bar">
+            <input type="text" id="cors-add-input" placeholder="http://host:port, https://example.com …" autocomplete="off" spellcheck="false">
+            <button type="button" id="cors-add-btn" class="btn btn-outline-accent">Add origin</button>
+          </div>
+          <div class="muted-inline" style="font-size:0.76rem;margin-top:4px;">
+            Tip: you can paste several at once separated by commas, spaces, or new lines. Trailing slashes are removed automatically.
+          </div>
+
+          <div class="cors-quick-bar">
+            <button type="button" id="cors-add-current-btn" class="btn btn-ghost btn-sm">+ This site's origin</button>
+            <button type="button" id="cors-allow-all-btn" class="btn btn-ghost btn-sm" title="Allow any website origin to call the API (less restrictive)">Allow all (*)</button>
+            <button type="button" id="cors-clear-btn" class="btn btn-ghost btn-sm">Clear list</button>
+          </div>
+
+          <div id="cors-origins-list" class="cors-origins-list"></div>
+
+          <div id="cors-feedback" class="cors-feedback" hidden></div>
+
+          <div class="option-actions">
+            <button type="button" id="cors-save-btn" class="btn btn-primary" disabled>Save CORS settings</button>
+            <button type="button" id="cors-reset-btn" class="btn btn-ghost" disabled>Discard changes</button>
+          </div>
+
+          <div class="cors-example-wrap">
+            <div class="muted-inline" style="font-size:0.75rem;margin-bottom:4px;">Example cross-origin request from an allowed web app:</div>
+            <pre id="cors-example-code" class="meta-code" style="margin:0;white-space:pre-wrap;"></pre>
+          </div>
+        </div>
+      </section>
+
+      <!-- Future option cards: add <section class="card option-card">…</section> here -->
+    </div>
+  </main>
+
+  <script src="{{ url_for('static', filename='options-page.js') }}?v={{ asset_version }}"></script>
+</body>
+</html>

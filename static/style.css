@@ -1576,6 +1576,7 @@ body.player-open .toast {
 /* Top navigation between pages */
 .app-nav {
   display: flex;
+  flex-wrap: wrap;
   gap: 4px;
   background: var(--card);
   border: 1px solid var(--border);
@@ -2415,6 +2416,139 @@ body.player-open .toast {
 
 @media (max-width: 560px) {
   .replace-form-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+
+/* ---------------- Options page (/options) ---------------- */
+.options-layout {
+  max-width: 1360px;
+  margin: 0 auto;
+  padding: 8px 24px 32px;
+}
+
+.options-intro {
+  margin-bottom: 18px;
+}
+
+.options-intro h2 {
+  margin: 0 0 6px;
+  font-size: 1.3rem;
+}
+
+.options-intro p {
+  margin: 0;
+  font-size: 0.9rem;
+}
+
+.options-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(460px, 1fr));
+  gap: 18px;
+  align-items: start;
+}
+
+.option-card {
+  display: flex;
+  flex-direction: column;
+}
+
+.option-body {
+  padding-top: 12px;
+}
+
+.option-desc {
+  font-size: 0.84rem;
+  line-height: 1.5;
+  margin-bottom: 14px;
+}
+
+.option-label {
+  display: block;
+  font-size: 0.83rem;
+  font-weight: 600;
+  margin-bottom: 6px;
+}
+
+.cors-add-bar {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.cors-add-bar input {
+  flex: 1;
+  min-width: 200px;
+}
+
+.cors-quick-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 10px;
+  margin-bottom: 12px;
+}
+
+.cors-origins-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 12px;
+}
+
+.cors-origin-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  background: #12151d;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 7px 10px 7px 12px;
+}
+
+.cors-origin-text {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.86rem;
+  word-break: break-all;
+}
+
+.cors-origin-text.cors-wildcard {
+  color: var(--accent);
+}
+
+.cors-feedback {
+  margin-bottom: 12px;
+}
+
+.cors-ok {
+  background: rgba(74, 222, 128, 0.08);
+  border: 1px solid rgba(74, 222, 128, 0.3);
+  color: var(--green);
+  padding: 9px 12px;
+  border-radius: 8px;
+  font-size: 0.84rem;
+}
+
+.option-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 14px;
+}
+
+.cors-example-wrap {
+  border-top: 1px solid var(--border);
+  padding-top: 12px;
+}
+
+@media (max-width: 560px) {
+  .options-layout {
+    padding: 6px 12px 24px;
+  }
+
+  .options-grid {
     grid-template-columns: 1fr;
   }
 }
