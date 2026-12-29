@@ -35,7 +35,8 @@
     <div id="warnings" class="warnings" style="grid-column: 1 / -1;"></div>
 
     <div class="col-left">
-      <section class="card">
+      <section class="card card-affixed" id="add-and-queue-card">
+        <div class="affixed-section">
         <h2>Add from YouTube</h2>
         <p class="muted">Paste a song link, Shorts link, or several links (one per line). Saved as <code>trk_&lt;videoId&gt;.mp3</code>.</p>
 
@@ -88,6 +89,19 @@
             <span class="hint">Saves to <code id="dir-hint">music share</code></span>
           </div>
         </form>
+    
+        </div>
+        <div class="affixed-section affixed-queue">
+        <div class="card-header">
+          <div class="header-title">
+            <h2>Download queue</h2>
+            <span id="queue-badge" class="count-badge" hidden></span>
+          </div>
+          <button id="clear-jobs" class="btn btn-ghost btn-sm" type="button">Clear finished</button>
+        </div>
+        <div id="jobs-list" class="jobs-list"></div>
+    
+        </div>
       </section>
 
       <section class="card">
@@ -133,17 +147,6 @@
         </div>
         <div id="enrich-error" class="form-error" style="margin-top:10px;" hidden></div>
         <div id="enrich-status" class="enrich-status" hidden></div>
-      </section>
-
-      <section class="card">
-        <div class="card-header">
-          <div class="header-title">
-            <h2>Download queue</h2>
-            <span id="queue-badge" class="count-badge" hidden></span>
-          </div>
-          <button id="clear-jobs" class="btn btn-ghost btn-sm" type="button">Clear finished</button>
-        </div>
-        <div id="jobs-list" class="jobs-list"></div>
       </section>
     </div>
 

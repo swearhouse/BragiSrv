@@ -25,6 +25,11 @@
   box-sizing: border-box;
 }
 
+[hidden] {
+  display: none !important;
+}
+
+
 html, body {
   margin: 0;
   padding: 0;
@@ -1926,4 +1931,24 @@ body.player-open .toast {
     width: 100%;
     justify-content: center;
   }
+}
+
+/* Affixed Add from YouTube + Download queue joined into one card */
+.card-affixed {
+  padding: 0;
+  overflow: hidden;
+}
+
+.affixed-section {
+  padding: 20px;
+}
+
+.affixed-section.affixed-queue {
+  border-top: 1px solid var(--border-strong);
+  background: rgba(255, 255, 255, 0.012);
+  padding-top: 16px;
+}
+
+.affixed-section.affixed-queue .card-header {
+  margin-bottom: 12px;
 }

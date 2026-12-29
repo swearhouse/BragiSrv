@@ -273,6 +273,11 @@ def test_index_and_config(client, settings):
     assert b"/static/style.css?v=" in r.data
     assert b'id="metadata-modal"' in r.data
     assert b'id="library-status-filter"' in r.data
+    # Add from YouTube and Download queue are affixed inside one shared card, before Enrich metadata.
+    aff_start = r.data.index(b'id="add-and-queue-card"')
+    aff_end = r.data.index(b'id="enrich-btn"', aff_start)
+    aff_block = r.data[aff_start:aff_end]
+    assert b'id="download-form"' in aff_block and b'id="jobs-list"' in aff_block
     assert b'value="matched"' in r.data and b'value="unmatched"' in r.data and b'value="ignored"' in r.data
     # Template auto-reload prevents stale cached HTML on a running server.
     assert client.application.config["TEMPLATES_AUTO_RELOAD"] is True
