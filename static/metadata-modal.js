@@ -7,7 +7,7 @@
  */
 (function () {
   const state = {
-    metadataModal: { open: false, song: null, tab: "overview", confirmingDelete: false, deleting: false },
+    metadataModal: { open: false, song: null, tab: "overview", confirmingDelete: false, deleting: false, replaceJob: null, replaceJobId: null, replaceSubmitting: false, replaceError: null, replaceUrlDraft: "", replaceFormat: "mp3", replaceQuality: "320" },
   };
   let hooks = {
     onManualMatch: null,
@@ -16,6 +16,8 @@
     showManualMatch: true,
   };
   let eventsBound = false;
+  let replacePollTimer = null;
+  let replacePollToken = 0;
 
   function $(id) {
     return document.getElementById(id);
@@ -110,10 +112,19 @@ async function openMetadataModal(relPath) {
     // Ignore response if user closed modal before fetch completed.
     if (!state.metadataModal.open) return;
     state.metadataModal.song = song;
+    stopReplacePolling();
+    state.metadataModal.replaceJob = null;
+    state.metadataModal.replaceJobId = null;
+    state.metadataModal.replaceSubmitting = false;
+    state.metadataModal.replaceError = null;
+    state.metadataModal.replaceUrlDraft = "";
+    state.metadataModal.replaceFormat = "mp3";
+    state.metadataModal.replaceQuality = "320";
     $("metadata-copy").disabled = false;
     if ($("metadata-delete-btn")) $("metadata-delete-btn").disabled = !song.id;
     if ($("metadata-ignore-btn")) $("metadata-ignore-btn").disabled = !song.id;
     renderMetadataModal();
+    resumeActiveReplacementIfAny(song.id);
   } catch (err) {
     if (!state.metadataModal.open) return;
     $("metadata-body").innerHTML = `<div class="form-error">${esc(err.message)}</div>`;
@@ -121,6 +132,7 @@ async function openMetadataModal(relPath) {
 }
 
 function closeMetadataModal() {
+  stopReplacePolling();
   state.metadataModal.open = false;
   state.metadataModal.song = null;
   state.metadataModal.confirmingDelete = false;
@@ -386,8 +398,282 @@ function renderMetadataModal() {
 
   if (state.metadataModal.tab === "json") {
     body.innerHTML = `<pre class="meta-code" style="max-height:none;">${esc(JSON.stringify(song, null, 2))}</pre>`;
+  } else if (state.metadataModal.tab === "replace") {
+    body.innerHTML = renderReplaceTab(song);
   } else {
     body.innerHTML = renderMetadataOverview(song);
+  }
+}
+
+// ---------------------------------------------------------- Replace audio from YouTube
+
+function isReplaceActive(job) {
+  return Boolean(job && (job.status === "queued" || job.status === "downloading" || job.status === "processing"));
+}
+
+function fmtKbpsShort(bps) {
+  return bps ? `${Math.round(Number(bps) / 1000)} kbps` : "unknown bitrate";
+}
+
+function fmtDurShort(sec) {
+  if (sec == null || Number.isNaN(Number(sec))) return "";
+  const s = Math.max(0, Math.round(Number(sec)));
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return `${m}:${String(r).padStart(2, "0")}`;
+}
+
+function renderReplaceTab(song) {
+  const a = song.audio || {};
+  const bps = a.bitrate;
+  const low = Boolean(bps && Number(bps) < 192000);
+  const brText = fmtKbpsShort(bps);
+  const fmtLabel = String(a.codec || a.container || "audio").toUpperCase();
+  const dur = fmtDurShort(a.duration);
+  const activeJob = isReplaceActive(state.metadataModal.replaceJob);
+  const active = activeJob || state.metadataModal.replaceSubmitting;
+  const fmt = state.metadataModal.replaceFormat || "mp3";
+
+  return `
+    <div class="replace-current-card">
+      <div class="replace-current-row">
+        <span class="muted-inline">Current audio</span>
+        <strong class="${low ? "replace-low-br" : ""}">${esc(brText)}${low ? " (low bitrate)" : ""}</strong>
+        <span class="pill">${esc(fmtLabel)}</span>
+        ${dur ? `<span class="muted-inline">${esc(dur)}</span>` : ""}
+        ${a.size_bytes ? `<span class="muted-inline">${esc(formatBytes(a.size_bytes))}</span>` : ""}
+      </div>
+      <div class="muted-inline" style="margin-top:4px;font-size:0.78rem;word-break:break-all;">${esc(a.filename || a.path || "")}</div>
+    </div>
+
+    <div class="field" style="margin-bottom:10px;">
+      <label for="replace-url-input">YouTube link to replace this song's audio</label>
+      <input type="url" id="replace-url-input" placeholder="https://www.youtube.com/watch?v=..." value="${esc(state.metadataModal.replaceUrlDraft || "")}" autocomplete="off" spellcheck="false" ${active ? "disabled" : ""}>
+    </div>
+    <div class="replace-form-grid">
+      <div class="field">
+        <label for="replace-format-select">Audio format</label>
+        <select id="replace-format-select" ${active ? "disabled" : ""}>
+          <option value="mp3" ${fmt === "mp3" ? "selected" : ""}>MP3 (recommended)</option>
+          <option value="m4a" ${fmt === "m4a" ? "selected" : ""}>M4A (AAC)</option>
+          <option value="best" ${fmt === "best" ? "selected" : ""}>Original audio (no re-encode)</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="replace-quality-select">Target bitrate</label>
+        <select id="replace-quality-select" ${(active || fmt === "best") ? "disabled" : ""}>
+          ${["320", "256", "192", "128"].map((q) => `<option value="${q}" ${(state.metadataModal.replaceQuality || "320") === q ? "selected" : ""}>${q} kbps</option>`).join("")}
+        </select>
+      </div>
+    </div>
+
+    <div id="replace-form-error" class="form-error" style="margin-top:10px;" ${state.metadataModal.replaceError ? "" : "hidden"}>${esc(state.metadataModal.replaceError || "")}</div>
+
+    <div style="margin-top:12px;display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
+      <button type="button" id="replace-submit-btn" class="btn btn-primary" ${active ? "disabled" : ""}>${state.metadataModal.replaceSubmitting ? "Starting…" : (activeJob ? "Replacement in progress…" : "Replace audio from YouTube")}</button>
+      <span class="muted-inline" style="font-size:0.8rem;">Default: MP3 at 320 kbps for highest quality.</span>
+    </div>
+
+    <ul class="replace-notes muted-inline">
+      <li><strong>Keeps everything except the audio:</strong> title, artist, album, cover art, lyrics, tags, ratings, play counts, song ID and all playlist memberships stay unchanged.</li>
+      <li><strong>Safe until finished:</strong> your current audio file is only replaced once the new download succeeds. If it fails or is cancelled, the original file stays untouched.</li>
+      <li>Saved to the same filename (only the extension changes if you pick a different format). Closing this window does not cancel the download.</li>
+    </ul>
+
+    <div id="replace-progress-area" style="margin-top:14px;">${renderReplaceProgressHtml()}</div>`;
+}
+
+function renderReplaceProgressHtml() {
+  const job = state.metadataModal.replaceJob;
+  if (!job) return "";
+  const active = isReplaceActive(job);
+  const pct = Math.min(100, Math.max(0, Number(job.progress) || 0));
+  let statusLine = "";
+  let extra = "";
+
+  if (job.status === "queued") {
+    statusLine = "Queued — waiting for a download worker…";
+    extra = `<div class="progress-track"><div class="progress-fill" style="width:4%"></div></div>`;
+  } else if (job.status === "downloading") {
+    const speed = job.speed ? `${formatBytes(job.speed)}/s` : "";
+    const eta = job.eta != null ? `ETA ${job.eta}s` : "";
+    statusLine = `Downloading replacement: ${pct.toFixed(0)}%${speed ? " · " + esc(speed) : ""}${eta ? " · " + esc(eta) : ""}`;
+    extra = `<div class="progress-track"><div class="progress-fill" style="width:${pct.toFixed(1)}%"></div></div>`;
+  } else if (job.status === "processing") {
+    statusLine = "Converting audio and applying your saved metadata…";
+    extra = `<div class="progress-track"><div class="progress-fill processing" style="width:100%"></div></div>`;
+  } else if (job.status === "completed") {
+    const oldBr = job.old_bitrate != null ? job.old_bitrate : null;
+    const s = state.metadataModal.song;
+    const newBr = job.new_bitrate != null ? job.new_bitrate : (s && s.audio ? s.audio.bitrate : null);
+    statusLine = `<strong style="color:var(--green);">Replaced!</strong> Bitrate: ${esc(fmtKbpsShort(oldBr))} → ${esc(fmtKbpsShort(newBr))}`;
+    const srcUrl = s && s.audio
+      ? `${s.audio.stream_url || "/media/" + String(s.audio.path).split("/").map(encodeURIComponent).join("/")}?v=${encodeURIComponent(String(s.audio.mtime || ""))}`
+      : "";
+    extra = `
+      ${srcUrl ? `<audio controls preload="metadata" src="${esc(srcUrl)}" style="width:100%;margin-top:10px;height:38px;"></audio>` : ""}
+      <div class="muted-inline" style="margin-top:6px;font-size:0.8rem;">Metadata, cover art and playlist memberships were kept. Your upgraded song is ready.</div>`;
+  } else if (job.status === "error") {
+    statusLine = `<strong style="color:var(--red);">Replacement failed.</strong>`;
+    extra = `<div class="form-error" style="margin-top:8px;">${esc(job.error || "Download failed.")}</div>`;
+  } else if (job.status === "cancelled") {
+    statusLine = `<span class="muted-inline">Replacement cancelled — your original audio file was not changed.</span>`;
+  }
+
+  const cancelHtml = active
+    ? `<button type="button" id="replace-cancel-btn" class="btn btn-ghost btn-sm">Cancel download</button>`
+    : "";
+  return `
+    <div class="replace-status-box${job.status === "completed" ? " completed" : ""}" data-job-status="${esc(job.status)}">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+        <div style="font-size:0.88rem;">${statusLine}</div>
+        ${cancelHtml}
+      </div>
+      <div class="muted-inline" style="font-size:0.76rem;margin-top:4px;word-break:break-all;">Source: ${esc(job.url || "")}</div>
+      ${extra}
+    </div>`;
+}
+
+function updateReplaceProgressUi() {
+  if (!state.metadataModal.open || state.metadataModal.tab !== "replace" || state.metadataModal.confirmingDelete) return;
+  const area = $("replace-progress-area");
+  if (area) area.innerHTML = renderReplaceProgressHtml();
+
+  const activeJob = isReplaceActive(state.metadataModal.replaceJob);
+  const active = activeJob || state.metadataModal.replaceSubmitting;
+  const btn = $("replace-submit-btn");
+  if (btn) {
+    btn.disabled = active;
+    btn.textContent = state.metadataModal.replaceSubmitting ? "Starting…" : (activeJob ? "Replacement in progress…" : "Replace audio from YouTube");
+  }
+  const urlInput = $("replace-url-input");
+  if (urlInput) urlInput.disabled = active;
+  const fmtSel = $("replace-format-select");
+  if (fmtSel) fmtSel.disabled = active;
+  const qSel = $("replace-quality-select");
+  if (qSel) qSel.disabled = active || (state.metadataModal.replaceFormat || "mp3") === "best";
+
+  const errBox = $("replace-form-error");
+  if (errBox) {
+    errBox.textContent = state.metadataModal.replaceError || "";
+    errBox.hidden = !state.metadataModal.replaceError;
+  }
+}
+
+function stopReplacePolling() {
+  if (replacePollTimer) {
+    clearInterval(replacePollTimer);
+    replacePollTimer = null;
+  }
+  replacePollToken++;
+}
+
+function startReplacePolling(songId, jobId) {
+  stopReplacePolling();
+  const token = replacePollToken;
+  state.metadataModal.replaceJobId = jobId;
+
+  const tick = async () => {
+    if (
+      token !== replacePollToken
+      || !state.metadataModal.open
+      || !state.metadataModal.song
+      || state.metadataModal.song.id !== songId
+      || state.metadataModal.replaceJobId !== jobId
+    ) {
+      return;
+    }
+    try {
+      const data = await api(`/api/jobs/${encodeURIComponent(jobId)}`);
+      const job = data && data.job;
+      if (!job || token !== replacePollToken) return;
+      state.metadataModal.replaceJob = job;
+
+      if (!isReplaceActive(job)) {
+        stopReplacePolling();
+        if (job.status === "completed") {
+          try {
+            const fresh = await api(`/api/v1/songs/${encodeURIComponent(songId)}`);
+            if (state.metadataModal.open && state.metadataModal.song && state.metadataModal.song.id === songId) {
+              state.metadataModal.song = fresh;
+              renderMetadataModal();
+            }
+            if (typeof hooks.onChanged === "function") await hooks.onChanged(fresh);
+          } catch (_err) {
+            updateReplaceProgressUi();
+          }
+          showToast("Audio replaced from YouTube — metadata, cover art and playlists kept.");
+        } else {
+          updateReplaceProgressUi();
+        }
+        return;
+      }
+      updateReplaceProgressUi();
+    } catch (_err) {
+      // Transient poll error; next tick retries.
+    }
+  };
+
+  tick();
+  replacePollTimer = setInterval(tick, 1200);
+}
+
+async function resumeActiveReplacementIfAny(songId) {
+  try {
+    const data = await api("/api/jobs");
+    if (!state.metadataModal.open || !state.metadataModal.song || state.metadataModal.song.id !== songId) return;
+    const jobs = (data && data.jobs) || [];
+    const activeJob = jobs.find((j) => j.kind === "replace" && j.replace_song_id === songId && isReplaceActive(j));
+    if (activeJob) {
+      state.metadataModal.replaceJob = activeJob;
+      state.metadataModal.replaceJobId = activeJob.id;
+      if (state.metadataModal.tab === "replace") renderMetadataModal();
+      startReplacePolling(songId, activeJob.id);
+    }
+  } catch (_err) {}
+}
+
+async function startReplacement() {
+  const song = state.metadataModal.song;
+  if (!song || !song.id || state.metadataModal.replaceSubmitting || isReplaceActive(state.metadataModal.replaceJob)) return;
+  const url = String(state.metadataModal.replaceUrlDraft || "").trim();
+  if (!url) {
+    state.metadataModal.replaceError = "Paste a YouTube link first.";
+    updateReplaceProgressUi();
+    return;
+  }
+  state.metadataModal.replaceError = null;
+  state.metadataModal.replaceSubmitting = true;
+  state.metadataModal.replaceJob = null;
+  updateReplaceProgressUi();
+  try {
+    const data = await api(`/api/v1/songs/${encodeURIComponent(song.id)}/replace-audio`, {
+      method: "POST",
+      body: {
+        url,
+        format: state.metadataModal.replaceFormat || "mp3",
+        quality: state.metadataModal.replaceQuality || "320",
+      },
+    });
+    state.metadataModal.replaceSubmitting = false;
+    state.metadataModal.replaceJob = data.job;
+    state.metadataModal.replaceJobId = data.job.id;
+    updateReplaceProgressUi();
+    startReplacePolling(song.id, data.job.id);
+  } catch (err) {
+    state.metadataModal.replaceSubmitting = false;
+    state.metadataModal.replaceError = err.message;
+    updateReplaceProgressUi();
+  }
+}
+
+async function cancelReplacement() {
+  const job = state.metadataModal.replaceJob;
+  if (!job || !isReplaceActive(job)) return;
+  try {
+    await api(`/api/jobs/${encodeURIComponent(job.id)}/cancel`, { method: "POST" });
+  } catch (err) {
+    showToast(err.message, "error");
   }
 }
 
@@ -543,6 +829,15 @@ async function copyMetadataJson() {
     });
 
     $("metadata-body").addEventListener("click", async (ev) => {
+      if (ev.target.closest("#replace-submit-btn")) {
+        await startReplacement();
+        return;
+      }
+      if (ev.target.closest("#replace-cancel-btn")) {
+        await cancelReplacement();
+        return;
+      }
+
       const rescanBtn = ev.target.closest("[data-rescan-for-modal]");
       if (rescanBtn && !state.metadataModal.deleting) {
         rescanBtn.disabled = true;
@@ -559,6 +854,29 @@ async function copyMetadataJson() {
         renderMetadataModal();
       } else if (btn.dataset.deleteAction === "confirm-delete") {
         deleteCurrentSong();
+      }
+    });
+
+    $("metadata-body").addEventListener("input", (ev) => {
+      if (ev.target && ev.target.id === "replace-url-input") {
+        state.metadataModal.replaceUrlDraft = ev.target.value;
+        if (state.metadataModal.replaceError) {
+          state.metadataModal.replaceError = null;
+          const errBox = $("replace-form-error");
+          if (errBox) errBox.hidden = true;
+        }
+      }
+    });
+
+    $("metadata-body").addEventListener("change", (ev) => {
+      const id = ev.target && ev.target.id;
+      if (id === "replace-format-select") {
+        state.metadataModal.replaceFormat = ev.target.value;
+        updateReplaceProgressUi();
+      } else if (id === "replace-quality-select") {
+        state.metadataModal.replaceQuality = ev.target.value;
+      } else if (id === "replace-url-input") {
+        state.metadataModal.replaceUrlDraft = ev.target.value;
       }
     });
 

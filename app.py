@@ -219,6 +219,13 @@ def create_app(
 
         return jsonify({"jobs": jobs}), 201
 
+    @app.get("/api/jobs/<job_id>")
+    def get_job(job_id: str):
+        job = manager.get_job(job_id)
+        if job is None:
+            return jsonify({"error": "Job not found."}), 404
+        return jsonify({"job": job})
+
     @app.post("/api/jobs/<job_id>/cancel")
     def cancel_job(job_id: str):
         ok = manager.cancel(job_id)
@@ -375,6 +382,26 @@ def create_app(
             except Exception:
                 pass
         return jsonify(to_api_song(doc))
+
+    @app.post("/api/v1/songs/<song_id>/replace-audio")
+    def api_v1_replace_song_audio(song_id: str):
+        payload = request.get_json(silent=True)
+        if not isinstance(payload, dict):
+            return jsonify({"error": "Expected a JSON object."}), 400
+        raw_url = payload.get("url", "")
+        if not isinstance(raw_url, str) or not raw_url.strip():
+            return jsonify({"error": "Enter a YouTube URL."}), 400
+        audio_format = str(payload.get("format") or "mp3").strip().lower()
+        if audio_format not in SUPPORTED_FORMATS:
+            return jsonify({"error": f"Invalid format '{audio_format}'."}), 400
+        quality = str(payload.get("quality") or "320").strip()
+        if quality not in SUPPORTED_QUALITIES:
+            return jsonify({"error": f"Invalid quality '{quality}'."}), 400
+        try:
+            job = manager.submit_replacement(song_id, raw_url, audio_format=audio_format, quality=quality)
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        return jsonify({"job": job}), 202
 
     @app.post("/api/v1/songs/<song_id>/ignore")
     def api_v1_set_song_ignore(song_id: str):

@@ -221,6 +221,10 @@ class Job:
     eta: int | None = None
     files: list[str] = field(default_factory=list)
     error: str | None = None
+    kind: str = "download"  # "download" or "replace"
+    replace_song_id: str | None = None
+    old_bitrate: int | None = None
+    new_bitrate: int | None = None
     warnings: list[str] = field(default_factory=list)
     errors_log: list[str] = field(default_factory=list)
     playlist_index: int | None = None
@@ -258,6 +262,10 @@ class Job:
             "eta": self.eta,
             "files": list(self.files),
             "error": self.error,
+            "kind": self.kind,
+            "replace_song_id": self.replace_song_id,
+            "old_bitrate": self.old_bitrate,
+            "new_bitrate": self.new_bitrate,
             "warnings": self.warnings[-5:],
             "playlist_index": self.playlist_index,
             "playlist_count": self.playlist_count,
@@ -357,6 +365,63 @@ class DownloadManager:
         with self._lock:
             return [job.to_dict() for job in new_jobs]
 
+    def get_job(self, job_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            job = self._jobs.get(job_id)
+            return job.to_dict() if job is not None else None
+
+    def submit_replacement(
+        self,
+        song_id: str,
+        url: str,
+        audio_format: str = "mp3",
+        quality: str = "320",
+    ) -> dict[str, Any]:
+        """Queue a background job that replaces an existing song's audio from a YouTube link.
+
+        Downloads into an isolated staging folder first; the existing song file is
+        only replaced once the download and post-processing succeed.
+        """
+        if self.library_store is None:
+            raise ValueError("Library store is not available for replacements.")
+
+        # Raises LibraryNotFoundError (mapped to 404 by Flask) if the song doesn't exist.
+        song = self.library_store.get_song(song_id)
+        clean_url = validate_youtube_url(url)
+
+        fmt = str(audio_format or "mp3").strip().lower()
+        if fmt not in SUPPORTED_FORMATS:
+            raise ValueError(f"Unsupported format '{fmt}'. Choose from: {', '.join(SUPPORTED_FORMATS)}")
+        q = str(quality or "320").strip()
+        if q not in SUPPORTED_QUALITIES:
+            raise ValueError(f"Unsupported quality '{q}'. Choose from: {', '.join(SUPPORTED_QUALITIES)}")
+
+        with self._lock:
+            for j in self._jobs.values():
+                if (
+                    j.kind == "replace"
+                    and j.replace_song_id == song_id
+                    and j.status in ACTIVE_STATUSES
+                ):
+                    raise ValueError("A replacement download is already in progress for this song.")
+
+            job = Job(
+                id=uuid.uuid4().hex[:12],
+                url=clean_url,
+                audio_format=fmt,
+                quality=q,
+                playlist=False,
+                kind="replace",
+                replace_song_id=song_id,
+                title=song.get("title") or song.get("audio", {}).get("filename"),
+                old_bitrate=song.get("audio", {}).get("bitrate"),
+            )
+            self._jobs[job.id] = job
+            self._prune_history_locked()
+
+        self._queue.put(job.id)
+        return job.to_dict()
+
     def list_jobs(self) -> list[dict[str, Any]]:
         with self._lock:
             # Newest first for the UI.
@@ -421,6 +486,10 @@ class DownloadManager:
                 self._queue.task_done()
 
     def _run_job(self, job: Job) -> None:
+        if job.kind == "replace":
+            self._run_replace_job(job)
+            return
+
         infos_by_path: dict[str, dict[str, Any]] = {}
         opts = self._build_opts(job, infos_by_path)
         info = None
@@ -473,6 +542,101 @@ class DownloadManager:
                     if job.files:
                         msg = f"{msg} (Downloaded {len(job.files)} file(s) before failing.)"
                     job.error = msg or (job.errors_log[-1] if job.errors_log else repr(exc))
+
+    def _run_replace_job(self, job: Job) -> None:
+        import shutil as _shutil
+
+        staging_dir = (self.music_dir / ".bragisrv" / "replace_jobs" / job.id).resolve()
+        infos_by_path: dict[str, dict[str, Any]] = {}
+        staged_hook_files: list[str] = []
+        info = None
+
+        try:
+            staging_dir.mkdir(parents=True, exist_ok=True)
+            opts = self._build_opts(job, infos_by_path)
+            opts["paths"] = {"home": str(staging_dir)}
+            opts["outtmpl"] = "replacement.%(ext)s"
+            opts["noplaylist"] = True
+            opts["ignoreerrors"] = False
+            opts["overwrites"] = True
+
+            # Do not record staging paths into job.files as new share songs.
+            def on_stage_hook(filepath: str) -> None:
+                if job.cancel_event.is_set():
+                    raise JobCancelled()
+                if filepath:
+                    staged_hook_files.append(str(filepath))
+
+            opts["post_hooks"] = [on_stage_hook]
+
+            with self._ydl_factory(opts) as ydl:
+                info = ydl.extract_info(job.url, download=True)
+
+            if job.cancel_event.is_set():
+                raise JobCancelled()
+
+            # Locate the finished staged audio file (inside staging_dir only).
+            raw_candidates = list(staged_hook_files) + self._filepaths_from_info(info)
+            raw_candidates.extend(str(p) for p in staging_dir.glob("replacement.*"))
+            candidates: list[Path] = []
+            for fp in raw_candidates:
+                try:
+                    p = Path(fp).resolve()
+                    p.relative_to(staging_dir)
+                except (OSError, ValueError):
+                    continue
+                if p.suffix.lower() in AUDIO_EXTENSIONS and p.is_file() and p.stat().st_size > 0:
+                    if p not in candidates:
+                        candidates.append(p)
+
+            if not candidates:
+                raise RuntimeError("Download finished but produced no playable audio file.")
+
+            chosen: Path | None = None
+            if job.audio_format in ("mp3", "m4a"):
+                target_suffix = "." + job.audio_format
+                ext_matches = [p for p in candidates if p.suffix.lower() == target_suffix]
+                if ext_matches:
+                    chosen = max(ext_matches, key=lambda p: p.stat().st_size)
+            if chosen is None:
+                chosen = max(candidates, key=lambda p: p.stat().st_size)
+
+            with self._lock:
+                job.status = "processing"
+
+            yt_info = info if isinstance(info, dict) else None
+            new_doc = self.library_store.replace_song_audio(job.replace_song_id, chosen, yt_info=yt_info)
+            new_audio = (new_doc.get("audio") or {}) if isinstance(new_doc, dict) else {}
+
+            with self._lock:
+                job.new_bitrate = new_audio.get("bitrate")
+                if new_doc.get("title"):
+                    job.title = new_doc["title"]
+                job.add_file(new_audio.get("path") or "")
+                job.speed = None
+                job.eta = None
+                job.finished_at = time.time()
+                if job.cancel_event.is_set():
+                    job.status = "cancelled"
+                else:
+                    job.status = "completed"
+                    job.progress = 100.0
+        except Exception as exc:
+            with self._lock:
+                job.speed = None
+                job.eta = None
+                job.finished_at = time.time()
+                if job.cancel_event.is_set() or isinstance(exc, JobCancelled):
+                    job.status = "cancelled"
+                    job.error = None
+                else:
+                    job.status = "error"
+                    msg = clean_message(str(exc))
+                    job.error = (msg or (job.errors_log[-1] if job.errors_log else repr(exc)))
+                    if job.error and "original" not in job.error.lower():
+                        job.error = f"{job.error} (Original audio file was not changed.)"
+        finally:
+            _shutil.rmtree(staging_dir, ignore_errors=True)
 
     def _record_library_metadata(
         self,

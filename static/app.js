@@ -226,7 +226,7 @@ function jobStatusLabel(job) {
     case "queued": return "Queued";
     case "downloading": return "Downloading";
     case "processing": return job.format === "best" ? "Finalizing" : "Converting";
-    case "completed": return "Added to share";
+    case "completed": return job.kind === "replace" ? "Audio replaced" : "Added to share";
     case "error": return "Failed";
     case "cancelled": return "Cancelled";
     default: return job.status;
@@ -294,13 +294,21 @@ function renderJobs(jobs) {
 
     let subline = "";
     if (job.status === "completed") {
-      subline = `${job.files.length} track${job.files.length === 1 ? "" : "s"} on the share`;
+      if (job.kind === "replace") {
+        const oldB = job.old_bitrate ? `${Math.round(job.old_bitrate / 1000)} kbps` : "?";
+        const newB = job.new_bitrate ? `${Math.round(job.new_bitrate / 1000)} kbps` : "?";
+        subline = `Bitrate: ${oldB} \u2192 ${newB} · metadata & playlists kept`;
+      } else {
+        subline = `${job.files.length} track${job.files.length === 1 ? "" : "s"} on the share`;
+      }
     } else if (job.status === "cancelled") {
-      subline = "Cancelled by user";
+      subline = job.kind === "replace" ? "Cancelled — original audio kept" : "Cancelled by user";
     } else if (job.status === "error") {
-      subline = job.files && job.files.length
-        ? `${job.files.length} file(s) saved before failure`
-        : "Download failed — see details below";
+      subline = job.kind === "replace"
+        ? "Replacement failed — original audio kept"
+        : (job.files && job.files.length
+          ? `${job.files.length} file(s) saved before failure`
+          : "Download failed — see details below");
     }
 
     return `

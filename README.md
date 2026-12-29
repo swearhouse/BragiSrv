@@ -282,6 +282,17 @@ Open **`/songs`** (or click **Songs table** in the top navigation bar) to browse
 - **Sort & filter:** click any column header to sort ascending/descending (empty values stay last); filter live with the text search box, status dropdown (`All statuses`, `Matched`, `Not matched yet`, `Ignored`, `Favorites`) or playlist dropdown. Shows all matching rows (no row-count cap).
 - **Metadata pop-up & playback:** click a **title** to open the shared metadata modal (with Ignore and Delete); click **`▶`** on any row to play in the bottom player (steps through the filtered/sorted table with prev/next and auto-advance).
 
+## Replacing low-bitrate audio from a YouTube link
+
+Open any song's **metadata pop-up** (click its title on Library `/`, Playlists `/playlists`, or Songs table `/songs`) and go to the **Replace audio** tab to upgrade a low-bitrate file without losing your library organization.
+
+- Paste a YouTube video/song link and pick format/bitrate (defaults to **MP3 · 320 kbps**), then click **Replace audio from YouTube**.
+- **Keeps everything except the audio:** `song.id`, playlists & positions, title/artist/album, cover art, lyrics, ratings, play counts, tags, notes, and enrichment provenance are all preserved. Curated ID3 tags are written into the new file and bitrate/duration/sample rate/file size are re-read from the new audio.
+- **Safe on failure or cancel:** the new audio downloads into an isolated staging folder inside `.bragisrv/` first; your original audio file is backed up and only swapped once the download succeeds. If the download fails or is cancelled, the original file is untouched and staging files are cleaned up.
+- **Same filename:** saved in place with the same filename when the extension matches; if you choose a different format (e.g. `.mp3` → `.m4a`), it saves alongside as `<name>.m4a`, moves the sidecar and removes the old audio file, updating `audio.path` while keeping `song.id`.
+- Shows live progress, **Cancel** support, old → new bitrate on completion, and an inline player to listen immediately. Closing the pop-up keeps the download running in the background (also visible in the Library Download queue on `/`).
+- API: `POST /api/v1/songs/<song_id>/replace-audio` with `{"url": ..., "format": "mp3", "quality": "320"}` (`202` + job object) and `GET /api/jobs/<job_id>` for status polling.
+
 ## Metadata, playlists & building an external player app
 
 BragiSrv stores rich metadata on the share itself (no SQLite-over-NFS locking issues) in versioned, open JSON documents:

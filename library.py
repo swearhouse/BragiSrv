@@ -19,8 +19,10 @@ from __future__ import annotations
 
 import copy
 import os
+import shutil
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -813,6 +815,138 @@ class LibraryStore:
 
             self._persist_song_locked(doc, sync_id3=False)
             return deepcopy_dict(doc)
+
+    def replace_song_audio(
+        self,
+        song_id: str,
+        staged_audio_path: str | Path,
+        yt_info: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Replace a song's audio file with a staged download, keeping its identity.
+
+        Preserves song `id` (so playlist memberships stay intact), curated metadata,
+        cover art, ratings/tags/play counts, and only updates the technical audio
+        specs (bitrate, duration, codec, sample rate, channels, size, mtime) plus
+        `source` provenance from the new download. The old file is backed up until
+        the swap and sidecar write succeed, and restored on any failure.
+        """
+        staged = Path(staged_audio_path)
+        if not staged.is_file() or staged.stat().st_size <= 0:
+            raise ValueError("Downloaded audio file is missing or empty.")
+
+        new_ext = staged.suffix.lower()
+        if new_ext not in AUDIO_EXTENSIONS:
+            raise ValueError(f"Unsupported audio extension '{new_ext}'.")
+
+        with self._lock:
+            current = self._songs.get(song_id)
+            if current is None:
+                raise LibraryNotFoundError(f"Song not found: {song_id}")
+
+            old_doc = deepcopy_dict(current)
+            old_audio_rel = old_doc["audio"]["path"]
+            old_audio_path = self.music_dir / Path(old_audio_rel)
+            new_audio_rel = Path(old_audio_rel).with_suffix(new_ext).as_posix()
+            new_audio_path = self.music_dir / Path(new_audio_rel)
+
+            if new_audio_rel != old_audio_rel and new_audio_path.exists():
+                raise ValueError(f"Target file '{new_audio_rel}' already exists on the share; refusing to overwrite it.")
+
+            # Preserve curated cover art before touching any files on disk.
+            preserved_art: tuple[bytes, str] | None = None
+            art_doc = old_doc.get("artwork") or {}
+            if art_doc.get("embedded") or art_doc.get("path"):
+                try:
+                    preserved_art = self.get_artwork(song_id)
+                except Exception:
+                    preserved_art = None
+
+            # Back up current audio + sidecar inside .bragisrv (hidden from scanner).
+            backup_dir = self.meta_dir / "replace_backups"
+            backup_dir.mkdir(parents=True, exist_ok=True)
+            backup_audio = backup_dir / f"{song_id[:12]}-{uuid.uuid4().hex[:8]}{old_audio_path.suffix}"
+            old_sc_path = self.sidecar_path(old_audio_path)
+            backup_sidecar = backup_dir / (backup_audio.name + ".json")
+
+            has_old_file = old_audio_path.exists()
+            moved_new_into_place = False
+            backed_up_sidecar = False
+            doc = deepcopy_dict(old_doc)
+
+            try:
+                if has_old_file:
+                    os.replace(old_audio_path, backup_audio)
+                if old_sc_path.exists():
+                    shutil.copy2(old_sc_path, backup_sidecar)
+                    backed_up_sidecar = True
+
+                try:
+                    os.replace(staged, new_audio_path)
+                except OSError:
+                    # Cross-filesystem fallback (staging normally sits on the share so os.replace works).
+                    shutil.copy2(staged, new_audio_path)
+                    try:
+                        staged.unlink()
+                    except OSError:
+                        pass
+                moved_new_into_place = True
+
+                # Write curated metadata tags into the new audio file, and keep curated cover art.
+                write_tags(new_audio_path, doc)
+                if preserved_art is not None:
+                    if embed_artwork(new_audio_path, preserved_art[0], preserved_art[1]):
+                        doc.setdefault("artwork", {})["embedded"] = True
+                        doc["artwork"]["mime_type"] = preserved_art[1]
+
+                # Read actual technical specs (bitrate, duration, etc.) from the new audio file.
+                imported = read_tags_and_audio(new_audio_path)
+                for k in ("duration", "bitrate", "sample_rate", "channels", "codec", "lossless"):
+                    if imported.get("audio", {}).get(k) is not None:
+                        doc["audio"][k] = imported["audio"][k]
+                if preserved_art is None and isinstance(imported.get("artwork"), dict):
+                    doc["artwork"].update(imported["artwork"])
+
+                if yt_info:
+                    doc["source"] = extract_source_fields(yt_info)
+
+                doc["audio"]["path"] = new_audio_rel
+                doc["audio"]["filename"] = new_audio_path.name
+                doc["audio"]["container"] = new_ext.lstrip(".")
+                if new_audio_rel != old_audio_rel:
+                    self._song_by_path.pop(old_audio_rel, None)
+                self._persist_song_locked(doc, sync_id3=False)
+
+                if new_audio_rel != old_audio_rel and old_sc_path.exists():
+                    try:
+                        old_sc_path.unlink()
+                    except OSError:
+                        pass
+            except Exception:
+                # Restore original audio and sidecar so a failed replacement never loses the song.
+                try:
+                    if moved_new_into_place and new_audio_path.exists():
+                        new_audio_path.unlink()
+                    if has_old_file and backup_audio.exists():
+                        os.replace(backup_audio, old_audio_path)
+                    if backed_up_sidecar and backup_sidecar.exists():
+                        os.replace(backup_sidecar, old_sc_path)
+                    self._song_by_path.pop(new_audio_rel, None)
+                    if has_old_file or old_audio_rel in self._song_by_path:
+                        self._song_by_path[old_audio_rel] = song_id
+                    self._persist_song_locked(old_doc, sync_id3=False)
+                except Exception:
+                    pass
+                raise
+            finally:
+                for tmp in (backup_audio, backup_sidecar):
+                    try:
+                        if tmp.exists():
+                            tmp.unlink()
+                    except OSError:
+                        pass
+
+        self.refresh_catalog()
+        return deepcopy_dict(doc)
 
     def get_artwork(self, song_id: str) -> tuple[bytes, str] | None:
         with self._lock:
