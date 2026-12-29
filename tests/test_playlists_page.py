@@ -54,6 +54,12 @@ def test_playlists_page_and_navigation_routes(pl_page_env):
 
     js = c.get("/static/playlists.js")
     assert js.status_code == 200 and b"addSongsToActive" in js.data
+    # Rows in the scrolling flex lists must never be compressed by flex-shrink when many songs exist.
+    css = c.get("/static/style.css").data.decode("utf-8")
+    for selector in (".pick-row", ".pd-track-row"):
+        start = css.index(selector + " {")
+        block = css[start:css.index("}", start)]
+        assert "flex-shrink: 0" in block and "height: 56px" in block
 
 
 def test_playlist_crud_bulk_and_many_to_many_api(pl_page_env):
