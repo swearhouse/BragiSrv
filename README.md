@@ -264,6 +264,7 @@ Open **`/playlists`** (or click **Playlists** in the top navigation bar on the L
 - **Delete (playlist only):** **Delete** opens an inline confirmation that explicitly keeps all MP3 files and their metadata intact on the share — only the playlist JSON file is deleted.
 - **Bulk add songs:** right-hand **Add songs** panel has:
   - Text search + status filter (`Not in this playlist` default, `All songs`, `Not matched yet`, `Matched`).
+  - **▶ Preview button on every row** (including already-added songs) plays that song in the bottom player without selecting its checkbox — clicking again pauses/resumes, and **next / prev** (plus auto-advance) steps through the songs currently visible in the Add songs list.
   - **Every matching song is rendered** (no 200-row cap). Clicking a **song name** opens the exact same metadata pop-up as the Library page (Overview / Raw JSON, Copy JSON, Ignore toggle, and **Delete…** to permanently delete the MP3 + its `.json` sidecar and remove it from playlists & disk).
   - Per-song checkboxes (selections stay selected while you change search terms!) + **Select visible** + **Add selected (N)**.
   - **Add all visible (M)** one-click bulk add of all matching new songs (even beyond the 200 rows rendered on screen).

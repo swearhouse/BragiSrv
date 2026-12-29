@@ -1749,9 +1749,14 @@ body.player-open .toast {
   background: var(--card-hover);
 }
 
-.pd-track-row.playing {
+.pd-track-row.playing, .pick-row.playing {
   background: var(--amber-dim);
   border-color: rgba(242, 184, 75, 0.3);
+}
+
+.pick-play-btn {
+  flex-shrink: 0;
+  cursor: pointer;
 }
 
 .pd-check, .pick-check {

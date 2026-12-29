@@ -14,6 +14,7 @@ const state = {
   playQueue: [],
   playIndex: -1,
   playPlName: "",
+  playSource: "playlist",
 };
 
 function $(id) {
@@ -351,6 +352,9 @@ function renderPicker() {
     const extraBadges = otherPlaylistsHtml(s.id, pl.id);
     return `
       <div class="pick-row${already ? " already-in" : ""}" data-pick-sid="${esc(s.id)}" title="${already ? "Already in this playlist" : "Click to select/deselect"}">
+        <button type="button" class="track-play pick-play-btn" data-preview-sid="${esc(s.id)}" title="Play preview" aria-label="Play ${esc(s.title || s.id)}">
+          <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><path d="M7 4.5v15l12-7.5z" fill="currentColor"/></svg>
+        </button>
         <input type="checkbox" class="pick-check" data-sid="${esc(s.id)}" ${checked} ${already ? "disabled" : ""} aria-label="Select ${esc(s.title || s.id)}">
         <div class="pick-info">
           <div class="pd-title"><button type="button" class="track-title-btn" title="Click to view metadata — ${esc(s.title || s.audio.filename)}" data-info-path="${esc(s.audio.path)}">${esc(s.title || s.audio.filename)}</button></div>
@@ -361,6 +365,7 @@ function renderPicker() {
   }).join("");
 
   $("pick-more").hidden = true;
+  updatePlayHighlight();
 }
 
 // ---------------------------------------------------------- actions
@@ -560,6 +565,7 @@ function startPlaylistPlayback(songIdStart = null) {
   }
   state.playQueue = q;
   state.playPlName = pl.name;
+  state.playSource = "playlist";
   state.playIndex = 0;
   if (songIdStart) {
     const idx = q.findIndex((s) => s.id === songIdStart);
@@ -588,15 +594,50 @@ function stepTrack(delta) {
   playCurrentTrack();
 }
 
+const PLAY_SVG = `<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><path d="M7 4.5v15l12-7.5z" fill="currentColor"/></svg>`;
+const PAUSE_SVG = `<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><rect x="6" y="5" width="4" height="14" fill="currentColor"/><rect x="14" y="5" width="4" height="14" fill="currentColor"/></svg>`;
+
 function updatePlayHighlight() {
   const current = state.playQueue[state.playIndex];
-  document.querySelectorAll(".pd-track-row").forEach((row) => {
-    const playing = current && row.dataset.trackSid === current.id && !$("pl-audio").paused;
-    row.classList.toggle("playing", Boolean(playing));
-  });
   const audio = $("pl-audio");
+  const audioPlaying = Boolean(current && audio && !audio.paused);
+  document.querySelectorAll(".pd-track-row").forEach((row) => {
+    row.classList.toggle("playing", Boolean(audioPlaying && row.dataset.trackSid === current.id));
+  });
+  document.querySelectorAll(".pick-row").forEach((row) => {
+    const isThis = Boolean(current && row.dataset.pickSid === current.id);
+    const isPlayingThis = audioPlaying && isThis;
+    row.classList.toggle("playing", isPlayingThis);
+    const btn = row.querySelector(".pick-play-btn");
+    if (btn) {
+      btn.innerHTML = isPlayingThis ? PAUSE_SVG : PLAY_SVG;
+      btn.title = isPlayingThis ? "Pause preview" : "Play preview";
+      btn.setAttribute("aria-label", (isPlayingThis ? "Pause " : "Play ") + (isThis ? current.title || "" : ""));
+    }
+  });
   if ($("pl-prev-btn")) $("pl-prev-btn").disabled = state.playIndex <= 0;
   if ($("pl-next-btn")) $("pl-next-btn").disabled = state.playIndex < 0 || state.playIndex >= state.playQueue.length - 1;
+}
+
+function togglePickerPreview(songId) {
+  const audio = $("pl-audio");
+  // Clicking the already-playing preview song toggles pause/play.
+  if (state.playSource === "preview" && state.playQueue[state.playIndex] && state.playQueue[state.playIndex].id === songId && !$("pl-player-bar").hidden) {
+    if (audio.paused) audio.play().catch(() => {});
+    else audio.pause();
+    updatePlayHighlight();
+    return;
+  }
+
+  // Build preview queue from visible picker rows in on-screen order (supports next/prev & auto-advance).
+  const ids = [...document.querySelectorAll("#pick-results .pick-row")].map((r) => r.dataset.pickSid);
+  const queue = ids.map((id) => state.songsById.get(id)).filter((s) => s && s.audio && s.audio.path);
+  if (!queue.length) return;
+  state.playQueue = queue;
+  state.playIndex = Math.max(0, queue.findIndex((s) => s.id === songId));
+  state.playPlName = "Preview (Add songs)";
+  state.playSource = "preview";
+  playCurrentTrack();
 }
 
 function bindAudioEvents() {
@@ -754,6 +795,12 @@ function bindEvents() {
   });
 
   $("pick-results").addEventListener("click", (ev) => {
+    const playBtn = ev.target.closest("[data-preview-sid]");
+    if (playBtn) {
+      ev.stopPropagation();
+      togglePickerPreview(playBtn.dataset.previewSid);
+      return;
+    }
     const row = ev.target.closest(".pick-row");
     if (!row || row.classList.contains("already-in")) return;
     if (ev.target.tagName === "INPUT" || ev.target.closest("[data-info-path]")) return; // handled by 'change' listener
