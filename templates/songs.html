@@ -105,8 +105,10 @@
   </div>
 
   {% include "_metadata_modal.html" %}
+  {% include "_manual_match_modal.html" %}
 
   <script src="{{ url_for('static', filename='metadata-modal.js') }}?v={{ asset_version }}"></script>
+  <script src="{{ url_for('static', filename='manual-match.js') }}?v={{ asset_version }}"></script>
   <script src="{{ url_for('static', filename='songs-table.js') }}?v={{ asset_version }}"></script>
 </body>
 </html>

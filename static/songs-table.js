@@ -741,11 +741,28 @@
     state.playlistMembersByPlaylistId = new Map();
     loadColumnPrefs();
     renderColumnPanelList();
+    const handleSongUpdated = (updated) => {
+      refreshOneSong(updated);
+      // Keep any queued playback titles in sync with edited metadata.
+      state.playQueue = state.playQueue.map((s) => state.songsById.get(s.id) || s);
+      if (state.playIndex >= 0 && state.playQueue[state.playIndex]) {
+        const cur = state.playQueue[state.playIndex];
+        $("st-player-title").textContent = cur.title || aud(cur).filename || "Untitled";
+      }
+    };
+
+    if (window.BragiManualMatch) {
+      window.BragiManualMatch.init({ onMatched: handleSongUpdated });
+    }
+
     if (window.BragiMetadataModal) {
       window.BragiMetadataModal.init({
-        showManualMatch: false,
+        showManualMatch: true,
+        onManualMatch: (songId) => {
+          if (window.BragiManualMatch) window.BragiManualMatch.open(songId);
+        },
         onDeleted: () => loadData(),
-        onChanged: (updated) => refreshOneSong(updated),
+        onChanged: (updated) => handleSongUpdated(updated),
       });
     }
     bindEvents();

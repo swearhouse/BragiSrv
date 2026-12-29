@@ -85,7 +85,7 @@ def create_app(
             static_dir = Path(app.static_folder or "static")
             version = int(max(
                 (static_dir / name).stat().st_mtime
-                for name in ("app.js", "playlists.js", "songs-table.js", "metadata-modal.js", "style.css")
+                for name in ("app.js", "playlists.js", "songs-table.js", "metadata-modal.js", "manual-match.js", "style.css")
                 if (static_dir / name).exists()
             ))
         except OSError:

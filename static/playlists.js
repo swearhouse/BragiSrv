@@ -859,9 +859,27 @@ function bindEvents() {
 }
 
 document.addEventListener("DOMContentLoaded", async () => {
+  const refreshSongsAfterEdit = async () => {
+    await loadSongs();
+    state.playQueue = state.playQueue.map((s) => state.songsById.get(s.id) || s);
+    if (state.playIndex >= 0 && state.playQueue[state.playIndex]) {
+      const cur = state.playQueue[state.playIndex];
+      $("pl-player-title").textContent = cur.title || cur.audio.filename;
+    }
+    renderDetail();
+    renderPicker();
+  };
+
+  if (window.BragiManualMatch) {
+    window.BragiManualMatch.init({ onMatched: refreshSongsAfterEdit });
+  }
+
   if (window.BragiMetadataModal) {
     window.BragiMetadataModal.init({
-      showManualMatch: false,
+      showManualMatch: true,
+      onManualMatch: (songId) => {
+        if (window.BragiManualMatch) window.BragiManualMatch.open(songId);
+      },
       onDeleted: async (relPath) => {
         const audio = $("pl-audio");
         const cur = state.playQueue[state.playIndex];
@@ -874,11 +892,7 @@ document.addEventListener("DOMContentLoaded", async () => {
         await Promise.all([loadSongs(), loadPlaylists()]);
         renderAll();
       },
-      onChanged: async () => {
-        await loadSongs();
-        renderDetail();
-        renderPicker();
-      },
+      onChanged: refreshSongsAfterEdit,
     });
   }
   bindEvents();

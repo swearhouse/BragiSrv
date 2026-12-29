@@ -1,0 +1,27 @@
+  <div id="manual-match-modal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="mm-title">
+    <div class="modal-card">
+      <div class="modal-header">
+        <div class="modal-head-text">
+          <h2 id="mm-title">Manual match</h2>
+          <p id="mm-sub" class="modal-sub">Search for the right track to apply.</p>
+        </div>
+        <button type="button" id="mm-close" class="btn btn-ghost btn-icon" title="Close (Esc)" aria-label="Close manual match">&#10005;</button>
+      </div>
+      <div class="modal-body" style="padding:16px 20px;overflow-y:auto;">
+        <div id="mm-search-view">
+          <div id="mm-target-label" class="muted-inline" style="margin-bottom:10px;"></div>
+          <div class="checks" style="margin-bottom:10px;display:flex;gap:16px;flex-wrap:wrap;">
+            <label class="check"><input type="checkbox" id="mm-src-deezer" checked> <span>Deezer</span></label>
+            <label class="check"><input type="checkbox" id="mm-src-mb" checked> <span>MusicBrainz</span></label>
+          </div>
+          <div class="manual-search-bar" style="display:flex;gap:8px;margin-bottom:12px;flex-wrap:wrap;">
+            <input type="text" id="mm-query-input" placeholder="Search artist, song title, album…" autocomplete="off" style="flex:1;min-width:200px;">
+            <button type="button" class="btn btn-primary" id="mm-search-btn">Search</button>
+          </div>
+          <div id="mm-warnings"></div>
+          <div id="mm-results"></div>
+        </div>
+        <div id="mm-saved-view" hidden></div>
+      </div>
+    </div>
+  </div>
