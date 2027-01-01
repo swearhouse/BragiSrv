@@ -192,3 +192,60 @@ def test_lockout_guard_and_session_invalidation_and_manual_file_edit(auth_env):
     auth_file.write_text(json.dumps({"enabled": False, "users": [{"username": "handuser", "password": "handpass"}]}), encoding="utf-8")
     assert c.get("/").status_code == 200
     assert c.get("/api/v1/songs").status_code == 200
+
+
+def test_default_admin_admin_created_and_enforced_on_fresh_share(tmp_path, base_mp3_bytes, monkeypatch):
+    monkeypatch.setenv("AUTH_DEFAULT_ENABLED", "1")
+    music = tmp_path / "fresh_music"
+    mp3 = write_test_song(music, "Song.mp3", "Song", "Band", base_mp3_bytes)
+    store = LibraryStore(music)
+    store.scan()
+    app = create_app(settings=Settings(music_dir=music), store=store, background_scan=False)
+    app.testing = True
+    c = app.test_client()
+
+    # auth.json auto-created with cleartext admin/admin enabled.
+    auth_file = music / ".bragisrv" / "auth.json"
+    assert auth_file.exists()
+    raw = auth_file.read_text(encoding="utf-8")
+    assert '"admin"' in raw
+    cfg = json.loads(raw)
+    assert cfg == {"enabled": True, "users": [{"username": "admin", "password": "admin"}]}
+
+    # Site and API require auth out of the box.
+    assert c.get("/").status_code == 302 and "/login" in c.get("/").headers["Location"]
+    assert c.get("/api/v1/songs").status_code == 401
+    assert c.get("/healthz").status_code == 200
+
+    # Log in with initial admin/admin -> works.
+    r_login = c.post("/login", data={"username": "admin", "password": "admin"})
+    assert r_login.status_code == 302
+    assert c.get("/").status_code == 200 and c.get("/api/v1/songs").status_code == 200
+
+    # Changing password in JSON file works live (Basic auth verifies against new cleartext password).
+    auth_file.write_text(json.dumps({"enabled": True, "users": [{"username": "admin", "password": "changed123"}]}), encoding="utf-8")
+    c_clean = app.test_client()  # no session cookie — tests Basic auth directly
+    assert c_clean.get("/api/v1/songs", headers={"Authorization": _basic_header("admin", "admin")}).status_code == 401
+    assert c_clean.get("/api/v1/songs", headers={"Authorization": _basic_header("admin", "changed123")}).status_code == 200
+    # New logins also require the new password now.
+    assert c_clean.post("/login", data={"username": "admin", "password": "admin"}).status_code == 401
+    assert c_clean.post("/login", data={"username": "admin", "password": "changed123"}).status_code == 302
+
+
+def test_existing_auth_json_never_overwritten_by_default(tmp_path, base_mp3_bytes, monkeypatch):
+    monkeypatch.setenv("AUTH_DEFAULT_ENABLED", "1")
+    music = tmp_path / "existing_music"
+    write_test_song(music, "Song.mp3", "Song", "Band", base_mp3_bytes)
+    store = LibraryStore(music)
+    store.scan()
+    auth_file = music / ".bragisrv" / "auth.json"
+    auth_file.parent.mkdir(parents=True, exist_ok=True)
+    custom = {"enabled": False, "users": [{"username": "customuser", "password": "custompw"}]}
+    auth_file.write_text(json.dumps(custom), encoding="utf-8")
+
+    app = create_app(settings=Settings(music_dir=music), store=store, background_scan=False)
+    app.testing = True
+    c = app.test_client()
+    # Login stays disabled (as saved in JSON) and file untouched.
+    assert c.get("/api/v1/songs").status_code == 200
+    assert json.loads(auth_file.read_text(encoding="utf-8")) == custom

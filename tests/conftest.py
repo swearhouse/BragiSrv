@@ -20,6 +20,12 @@ def find_ffmpeg() -> str | None:
 FFMPEG = find_ffmpeg()
 
 
+@pytest.fixture(autouse=True)
+def _test_auth_default_off(monkeypatch):
+    """Existing tests build plain test clients; default fresh-share login is tested explicitly with env set."""
+    monkeypatch.setenv("AUTH_DEFAULT_ENABLED", "0")
+
+
 @pytest.fixture(scope="session")
 def base_mp3_bytes(tmp_path_factory) -> bytes:
     if not FFMPEG:

@@ -151,6 +151,7 @@ By default BragiSrv runs on `http://0.0.0.0:8080` using the **waitress** WSGI se
 | `YTDLP_REMOTE_COMPONENTS` | `ejs:github` | Comma-separated yt-dlp remote components (lets Node fetch its EJS solver script; set `""` to disable). |
 | `CORS_ALLOWED_ORIGINS` | unset (CORS off) | Initial comma-separated CORS origins on first start (overridden once saved via `/options` or `PUT /api/v1/options`). |
 | `AUTH_JSON_FILE` | `<MUSIC_DIR>/.bragisrv/auth.json` | Path to the cleartext JSON users file for login. |
+| `AUTH_DEFAULT_ENABLED` | `1` (enabled with `admin`/`admin`) | Set to `0` to start with login off when `auth.json` doesn't exist yet. |
 | `SECRET_KEY` | auto-generated & saved on share | Flask session signing key (auto-persisted at `.bragisrv/flask_secret.key` so logins survive restarts). |
 
 > **JavaScript runtime for YouTube (yt-dlp 2026+):** modern YouTube player extraction requires a JS runtime (**Deno >= 2.3** or **Node >= 22**) to solve YouTube's signature/`n` challenges and avoid missing formats. BragiSrv auto-detects `deno` / `node` on `PATH`. The Docker image bundles Deno automatically. On Windows/PC, Node 22+ or Deno on PATH is used automatically; Node's EJS solver script is fetched once from GitHub and cached (disable via `YTDLP_REMOTE_COMPONENTS=""` if you prefer offline-only).
@@ -299,7 +300,10 @@ Open any song's **metadata pop-up** (click its title on Library `/`, Playlists `
 
 ## Simple username / password login
 
-Optional simple login backed by a **cleartext JSON file** on the music share. Off by default until you add users and enable it.
+Simple login backed by a **cleartext JSON file** on the music share — **required by default** on a fresh install/share.
+
+- **Initial login:** when `.bragisrv/auth.json` does not exist yet, BragiSrv creates it as `admin` / `admin` (`{"enabled": true, "users": [{"username": "admin", "password": "admin"}]}`) and immediately requires login. Change it on `/options` or edit `auth.json` directly (set `"enabled": false` in `auth.json` to turn login off).
+- **Existing `auth.json` is never overwritten:** if you already created a users file (or set `"enabled": false`), BragiSrv respects it on restart. Set env `AUTH_DEFAULT_ENABLED=0` to prevent auto-creating an enabled admin file on a fresh share (starts with login off).
 
 - **Set up via UI:** open **Options → Authentication (username & password)**, add one or more users, click **Save users & login settings**, then follow **Open login page**. A **Log out** link appears in the top bar once signed in.
 - **Set up by editing the JSON file directly:** edit **`.bragisrv/auth.json`** on the music share (or set `AUTH_JSON_FILE` to point elsewhere):

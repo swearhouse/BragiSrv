@@ -17,6 +17,7 @@ by watching file mtime/size (no server restart needed).
 from __future__ import annotations
 
 import hmac
+import os
 import secrets
 import threading
 from pathlib import Path
@@ -61,12 +62,32 @@ def normalize_users(raw: Any) -> list[dict[str, str]]:
 
 
 class AuthStore:
-    def __init__(self, path: Path) -> None:
+    DEFAULT_USERNAME = "admin"
+    DEFAULT_PASSWORD = "admin"
+
+    def __init__(self, path: Path, default_enabled: bool | None = None) -> None:
         self.path = Path(path)
+        if default_enabled is None:
+            env_val = os.environ.get("AUTH_DEFAULT_ENABLED", "1").strip().lower()
+            default_enabled = env_val not in ("0", "false", "no", "off")
+        self._default_enabled = bool(default_enabled)
         self._lock = threading.RLock()
         self._sig: tuple[int, int] | None = None
         self._config: dict[str, Any] = {"enabled": False, "users": []}
         self._load_from_disk_locked(force=True)
+
+    def _write_initial_default_locked(self) -> None:
+        doc = {
+            "enabled": True,
+            "users": [{"username": self.DEFAULT_USERNAME, "password": self.DEFAULT_PASSWORD}],
+        }
+        try:
+            write_atomic_json(self.path, doc)
+            self._config = doc
+            self._sig = self._file_sig()
+        except OSError:
+            self._config = doc
+            self._sig = None
 
     def _file_sig(self) -> tuple[int, int] | None:
         try:
@@ -102,8 +123,12 @@ class AuthStore:
         if not force and sig == self._sig:
             return
         if sig is None:
-            self._config = {"enabled": False, "users": []}
-            self._sig = None
+            if force and self._default_enabled:
+                # Fresh share / missing file at startup: create cleartext admin/admin file and require login.
+                self._write_initial_default_locked()
+            else:
+                self._config = {"enabled": False, "users": []}
+                self._sig = None
             return
         loaded = read_json_safe(self.path)
         try:
