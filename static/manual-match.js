@@ -97,6 +97,23 @@
     return artist ? `${title} ${artist}` : title;
   }
 
+  async function syncSources() {
+    try {
+      const options = await api("/api/v1/options");
+      const enabled = options.enrichment_sources || {};
+      for (const [source, id] of Object.entries({
+        deezer: "mm-src-deezer",
+        musicbrainz: "mm-src-mb",
+        discogs: "mm-src-discogs",
+      })) {
+        const input = $(id);
+        if (!input) continue;
+        input.disabled = enabled[source] === false;
+        if (input.disabled) input.checked = false;
+      }
+    } catch (_err) {}
+  }
+
   function isOpen() {
     return state.open;
   }
@@ -113,8 +130,9 @@
       state.open = true;
 
       const labelTitle = song.title || (song.audio && song.audio.filename) || "Untitled";
-      $("mm-target-label").innerHTML = `Matching: <strong style="color:var(--text)">${esc(labelTitle)}${song.artist ? " — " + esc(song.artist) : ""}</strong>`;
-      $("mm-sub").textContent = "Search Deezer & MusicBrainz and pick the right track to apply. Genres shown on each result.";
+      const currentDuration = fmtShortDur(song.audio && song.audio.duration);
+      $("mm-target-label").innerHTML = `Matching: <strong style="color:var(--text)">${esc(labelTitle)}${song.artist ? " — " + esc(song.artist) : ""}</strong>${currentDuration ? ` · Current track duration: <strong>${esc(currentDuration)}</strong>` : ""}`;
+      $("mm-sub").textContent = "Search enabled metadata services and pick the right track to apply. Genres shown on each result.";
       $("mm-query-input").value = buildDefaultQuery(song);
       $("mm-warnings").innerHTML = "";
       $("mm-results").innerHTML = `<div class="muted-inline">Review or edit the search terms above, then click <strong>Search</strong> (or press Enter) to find candidates. Nothing has been searched yet.</div>`;
@@ -149,8 +167,9 @@
     if (state.saving) return;
     const query = $("mm-query-input").value.trim();
     const sources = [];
-    if ($("mm-src-deezer").checked) sources.push("deezer");
-    if ($("mm-src-mb").checked) sources.push("musicbrainz");
+    if ($("mm-src-deezer").checked && !$("mm-src-deezer").disabled) sources.push("deezer");
+    if ($("mm-src-mb").checked && !$("mm-src-mb").disabled) sources.push("musicbrainz");
+    if ($("mm-src-discogs").checked && !$("mm-src-discogs").disabled) sources.push("discogs");
 
     const resBox = $("mm-results");
     if (!query) {
@@ -158,7 +177,7 @@
       return;
     }
     if (!sources.length) {
-      resBox.innerHTML = `<div class="form-error">Select Deezer or MusicBrainz to search.</div>`;
+      resBox.innerHTML = `<div class="form-error">Select at least one enabled metadata source.</div>`;
       return;
     }
 
@@ -330,6 +349,7 @@
     init(options = {}) {
       hooks = Object.assign(hooks, options);
       bindEvents();
+      syncSources();
     },
     open(songId) {
       open(songId);

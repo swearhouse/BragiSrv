@@ -359,6 +359,7 @@ def test_combined_enrichment_fills_metadata_cover_and_validates_schema(enrich_en
     lib_files = client.get("/api/library").get_json()["files"]
     match_entry = next(f for f in lib_files if f["id"] == song_id)
     assert match_entry["matched"] is True
+    assert match_entry["duration"] == song["audio"]["duration"]
 
     # Cover art embedded in real MP3 and exposed via artwork API.
     assert song["artwork"]["embedded"] is True
@@ -661,3 +662,68 @@ def test_runtime_only_unenriched_skips_already_matched_songs(enrich_env):
     assert updated["processed"] == 1
     assert updated["matched_count"] == 0
     assert fake.calls == [], f"Expected zero outbound API requests for skipped song, got {fake.calls}"
+
+
+def test_discogs_manual_search_and_apply(enrich_env):
+    enricher = enrich_env["enricher"]
+    enricher.set_discogs_token("test-discogs-token")
+    enricher.discogs_limiter = RateLimiter(0)
+    calls = []
+
+    release = {
+        "id": 123,
+        "title": "Whenever You Need Somebody",
+        "artists": [{"name": "Rick Astley"}],
+        "released": "1987-11-16",
+        "genres": ["Electronic"],
+        "styles": ["Synth-pop"],
+        "uri": "https://www.discogs.com/release/123",
+        "tracklist": [{
+            "position": "1",
+            "title": "Never Gonna Give You Up",
+            "duration": "3:32",
+        }],
+    }
+
+    def discogs_http(url, headers, timeout):
+        calls.append((url, headers))
+        assert headers.get("Authorization") == "Discogs token=test-discogs-token"
+        if "/database/search?" in url:
+            data = {"results": [{"id": 123}]}
+        elif url.endswith("/releases/123"):
+            data = release
+        else:
+            raise AssertionError(f"Unexpected Discogs request URL: {url}")
+        return 200, json.dumps(data).encode("utf-8"), {"Content-Type": "application/json"}
+
+    enricher.http_get = discogs_http
+    result = enricher.manual_search(
+        query="Never Gonna Give You Up Rick Astley",
+        sources=["discogs"],
+        limit=5,
+    )
+    assert len(result["candidates"]) == 1
+    candidate = result["candidates"][0]
+    assert candidate["source"] == "discogs"
+    assert candidate["candidate_id"] == "123:0"
+    assert candidate["duration"] == 212
+    assert candidate["year"] == 1987
+    assert candidate["genres"] == ["Synth-pop", "Electronic"]
+
+    song_id = enrich_env["store"].list_songs()[0][0]["id"]
+    automatic = enricher.lookup_song(
+        enrich_env["store"].get_song(song_id),
+        sources=["discogs"],
+        fetch_artwork=False,
+        apply=False,
+    )
+    assert automatic["status"] == "matched"
+    assert automatic["sources"] == ["discogs"]
+    assert automatic["patch"]["external_ids"]["discogs_release"] == "123"
+
+    updated = enricher.apply_candidate(song_id, "discogs", candidate["candidate_id"], fetch_artwork=False)
+    assert updated["album"] == "Whenever You Need Somebody"
+    assert updated["release_date"] == "1987-11-16"
+    assert updated["external_ids"]["discogs_release"] == "123"
+    assert updated["genres"] == ["Synth-pop", "Electronic"]
+    assert len(calls) == 5  # two searches/details and a final release fetch to apply the selected track

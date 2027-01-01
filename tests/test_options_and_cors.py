@@ -54,6 +54,11 @@ def test_options_page_and_nav_links(cors_env):
     assert 'id="cors-add-input"' in html
     assert 'id="cors-origins-list"' in html
     assert 'id="cors-save-btn"' in html
+    assert 'id="enrichment-option-card"' in html
+    assert 'id="enrichment-src-deezer"' in html
+    assert 'id="enrichment-src-musicbrainz"' in html
+    assert 'id="enrichment-src-discogs"' in html
+    assert 'id="discogs-token-input"' in html
     assert "options-page.js" in html
     assert '<a href="/options" class="nav-link active">Options</a>' in html
 
@@ -73,6 +78,7 @@ def test_cors_disabled_by_default_and_live_enabling(cors_env):
     r0 = c.get("/api/v1/options")
     assert r0.status_code == 200 and r0.get_json()["cors_origins"] == []
     assert "Access-Control-Allow-Origin" not in c.get("/api/v1/songs", headers={"Origin": origin}).headers
+
 
     # Enable two origins via PUT (trailing slash normalized).
     r1 = c.put("/api/v1/options", json={"cors_origins": [origin + "/", "https://player.example.com"]})
@@ -132,6 +138,42 @@ def test_cors_disabled_by_default_and_live_enabling(cors_env):
     r_off = c.put("/api/v1/options", json={"cors_origins": []})
     assert r_off.status_code == 200
     assert "Access-Control-Allow-Origin" not in c.get("/api/v1/songs", headers={"Origin": origin}).headers
+
+
+def test_metadata_service_options_keep_discogs_token_private(cors_env):
+    client, music = cors_env["client"], cors_env["music"]
+    before = client.get("/api/v1/options").get_json()
+    assert before["enrichment_sources"] == {
+        "deezer": True,
+        "musicbrainz": True,
+        "discogs": False,
+    }
+    assert before["discogs_token_configured"] is False
+    assert "discogs_token" not in before
+
+    token = "private-discogs-token"
+    saved = client.patch("/api/v1/options", json={
+        "enrichment_sources": {"deezer": False, "musicbrainz": True, "discogs": True},
+        "discogs_token": token,
+    })
+    assert saved.status_code == 200
+    assert saved.get_json()["enrichment_sources"] == {
+        "deezer": False,
+        "musicbrainz": True,
+        "discogs": True,
+    }
+    assert saved.get_json()["discogs_token_configured"] is True
+    assert token not in saved.get_data(as_text=True)
+    assert token not in client.get("/api/v1/options").get_data(as_text=True)
+    assert json.loads((music / ".bragisrv" / "options.json").read_text(encoding="utf-8"))["discogs_token"] == token
+
+    disabled = client.post("/api/v1/enrich/search", json={"query": "song", "sources": ["deezer"]})
+    assert disabled.status_code == 400
+    assert "enabled in Options" in disabled.get_json()["error"]
+
+    bad = client.patch("/api/v1/options", json={"enrichment_sources": {"discogs": "yes"}})
+    assert bad.status_code == 400
+    assert client.get("/api/v1/options").get_json()["discogs_token_configured"] is True
 
 
 def test_cors_wildcard_and_validation_and_persistence_across_restart(cors_env, monkeypatch):

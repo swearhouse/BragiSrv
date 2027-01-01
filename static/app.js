@@ -428,7 +428,7 @@ function renderLibrary() {
     const ignoreBadge = f.enrich_ignored ? `<span class="ignore-badge" title="Skipped by Enrich library runs (open metadata to unignore)">Ignored</span>` : "";
     let matchedBadge = "";
     if (f.matched) {
-      const srcText = f.match_sources && f.match_sources.length ? f.match_sources.join(" + ") : "MusicBrainz / Deezer";
+      const srcText = f.match_sources && f.match_sources.length ? f.match_sources.join(" + ") : "metadata providers";
       const scoreText = f.match_score != null ? ` (score ${f.match_score})` : "";
       matchedBadge = `<span class="match-badge" title="Metadata matched via ${esc(srcText)}${esc(scoreText)}"><svg viewBox="0 0 24 24" width="11" height="11" aria-hidden="true"><path d="M5 12.5 10 17.5 19 7" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></svg><span>Matched</span></span>`;
     }
@@ -753,9 +753,28 @@ function bindEvents() {
 
 function enrichSources() {
   const list = [];
-  if ($("enrich-src-deezer") && $("enrich-src-deezer").checked) list.push("deezer");
-  if ($("enrich-src-mb") && $("enrich-src-mb").checked) list.push("musicbrainz");
+  if ($("enrich-src-deezer") && $("enrich-src-deezer").checked && !$("enrich-src-deezer").disabled) list.push("deezer");
+  if ($("enrich-src-mb") && $("enrich-src-mb").checked && !$("enrich-src-mb").disabled) list.push("musicbrainz");
+  if ($("enrich-src-discogs") && $("enrich-src-discogs").checked && !$("enrich-src-discogs").disabled) list.push("discogs");
   return list;
+}
+
+async function syncEnrichmentSources() {
+  try {
+    const options = await api("/api/v1/options");
+    const enabled = options.enrichment_sources || {};
+    for (const [source, id] of Object.entries({
+      deezer: "enrich-src-deezer",
+      musicbrainz: "enrich-src-mb",
+      discogs: "enrich-src-discogs",
+    })) {
+      const input = $(id);
+      if (!input) continue;
+      const isEnabled = enabled[source] !== false;
+      input.disabled = !isEnabled;
+      if (!isEnabled) input.checked = false;
+    }
+  } catch (_err) {}
 }
 
 async function submitEnrichment(songIds) {
@@ -764,7 +783,7 @@ async function submitEnrichment(songIds) {
 
   const sources = enrichSources();
   if (!sources.length) {
-    errBox.textContent = "Select at least one source (Deezer or MusicBrainz).";
+    errBox.textContent = "Select at least one enabled metadata source.";
     errBox.hidden = false;
     return;
   }
@@ -1181,8 +1200,9 @@ function renderReviewModal(force = false) {
         metaRow("Genres", chips(patch.genres)),
         metaRow("BPM", plain(patch.bpm)),
         metaRow("ISRC", plain(patch.isrc)),
-        ext.musicbrainz_recording ? metaRow("MusicBrainz", `<a href="https://musicbrainz.org/recording/${encodeURIComponent(ext.musicbrainz_recording)}" target="_blank" rel="noopener noreferrer" style="color:var(--accent)">View recording ↗</a>`) : "",
-        ext.deezer_track ? metaRow("Deezer", `<a href="https://www.deezer.com/track/${encodeURIComponent(ext.deezer_track)}" target="_blank" rel="noopener noreferrer" style="color:var(--accent)">View track ↗</a>`) : "",
+         ext.musicbrainz_recording ? metaRow("MusicBrainz", `<a href="https://musicbrainz.org/recording/${encodeURIComponent(ext.musicbrainz_recording)}" target="_blank" rel="noopener noreferrer" style="color:var(--accent)">View recording ↗</a>`) : "",
+         ext.deezer_track ? metaRow("Deezer", `<a href="https://www.deezer.com/track/${encodeURIComponent(ext.deezer_track)}" target="_blank" rel="noopener noreferrer" style="color:var(--accent)">View track ↗</a>`) : "",
+         ext.discogs_release ? metaRow("Discogs", `<a href="https://www.discogs.com/release/${encodeURIComponent(ext.discogs_release)}" target="_blank" rel="noopener noreferrer" style="color:var(--accent)">View release ↗</a>`) : "",
       ].join("");
 
       html = `
@@ -1220,7 +1240,7 @@ function renderReviewModal(force = false) {
       const pct = Math.min(100, Math.max(0, Number(job.progress) || 0));
       $("review-body").innerHTML = `
         <div class="empty" style="text-align:left;padding:22px;">
-          <div style="font-weight:600;font-size:1rem;margin-bottom:6px;">Searching Deezer &amp; MusicBrainz for matches…</div>
+          <div style="font-weight:600;font-size:1rem;margin-bottom:6px;">Searching metadata services for matches…</div>
           <div class="muted-inline">Proposals will appear here automatically as they are found. ${esc(job.processed)} / ${esc(job.total)} songs checked so far.</div>
           <div class="progress-track" style="margin-top:12px;"><div class="progress-fill processing" style="width:${pct}%"></div></div>
           ${job.current_title ? `<div class="enrich-current">${esc(job.current_step || "")} — ${esc(job.current_title)}</div>` : ""}
@@ -1252,19 +1272,23 @@ function renderReviewModal(force = false) {
   state.review.manualShellKey = manualKey;
   const sid = state.review.targetSongId;
   const track = (state.allFiles || []).find((f) => f.id === sid);
+  const proposal = (state.review.proposals || []).find((p) => p.song_id === sid);
+  const proposalDuration = proposal && proposal.song_snapshot ? proposal.song_snapshot.duration : null;
+  const targetDuration = proposalDuration != null ? proposalDuration : (track && track.duration);
+  const durationLabel = fmtShortDur(targetDuration);
   const label = track ? (track.title || track.name) + (track.artist ? " — " + track.artist : "") : sid;
 
-  sub.textContent = "Search MusicBrainz & Deezer and pick the right track to apply.";
+  sub.textContent = "Search enabled metadata services and pick the right track to apply.";
   if (acceptAllBtn) acceptAllBtn.hidden = true;
   if (info) info.textContent = `Target: ${label}`;
 
   $("review-body").innerHTML = `
     <div style="margin-bottom:12px;display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;"><button type="button" class="btn btn-ghost btn-sm" data-review-action="back-to-proposal">&#8592; Back to review queue</button><button type="button" class="btn btn-ghost btn-sm" data-review-action="ignore-manual-target" title="Skip this song on future Enrich library runs">Ignore this song</button></div>
-    <div class="muted-inline" style="margin-bottom:10px;">Matching: <strong style="color:var(--text)">${esc(label)}</strong> · Sources: ${esc(enrichSources().join(" + ") || "none")}</div>
+     <div class="muted-inline" style="margin-bottom:10px;">Matching: <strong style="color:var(--text)">${esc(label)}</strong>${durationLabel ? ` · Current track duration: <strong>${esc(durationLabel)}</strong>` : ""} · Sources: ${esc(enrichSources().join(" + ") || "none")}</div>
     <div class="manual-search-bar">
       <input type="text" id="manual-query-input" value="${esc(state.review.query)}" placeholder="Search artist, song title, album…" autocomplete="off">
       <button type="button" class="btn btn-primary" id="manual-search-btn" data-review-action="manual-search">Search</button>
-      <button type="button" class="btn btn-outline-accent" data-review-action="auto-suggest" title="Optionally run an automatic MusicBrainz/Deezer match and review its suggestion">Auto-suggest</button>
+      <button type="button" class="btn btn-outline-accent" data-review-action="auto-suggest" title="Optionally search enabled services for an automatic suggestion">Auto-suggest</button>
     </div>
     <div id="manual-warnings"></div>
     <div id="manual-results"><div class="muted-inline">Review or edit the search terms above, then click <strong>Search</strong> (or press Enter) to find candidates. Nothing has been searched yet.</div></div>`;
@@ -1307,7 +1331,7 @@ async function runManualSearch() {
 
   const sources = enrichSources();
   if (!sources.length) {
-    resBox.innerHTML = `<div class="form-error">Select Deezer or MusicBrainz in the Enrich card first.</div>`;
+    resBox.innerHTML = `<div class="form-error">Select at least one enabled metadata source in the Enrich card.</div>`;
     return;
   }
 
@@ -1538,7 +1562,8 @@ document.addEventListener("DOMContentLoaded", () => {
   }
   bindEvents();
   loadConfig();
+  syncEnrichmentSources();
   pollTick();
   loadLibrary();
-  setInterval(loadConfig, 30000);
+  setInterval(() => { loadConfig(); syncEnrichmentSources(); }, 30000);
 });

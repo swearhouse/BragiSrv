@@ -101,11 +101,43 @@ def _env_default_cors() -> list[str]:
 
 DEFAULT_OPTIONS: dict[str, Any] = {
     "cors_origins": [],
+    "enrichment_sources": {
+        "deezer": True,
+        "musicbrainz": True,
+        "discogs": False,
+    },
+    "discogs_token": "",
 }
+
+
+def normalize_enrichment_sources(raw: Any) -> dict[str, bool]:
+    if not isinstance(raw, dict):
+        raise ValueError("'enrichment_sources' must be an object with deezer, musicbrainz, and discogs booleans.")
+    unknown = set(raw) - {"deezer", "musicbrainz", "discogs"}
+    if unknown:
+        raise ValueError(f"Unknown enrichment source(s): {', '.join(sorted(unknown))}.")
+    result = dict(DEFAULT_OPTIONS["enrichment_sources"])
+    for source, enabled in raw.items():
+        if not isinstance(enabled, bool):
+            raise ValueError(f"enrichment_sources.{source} must be a boolean.")
+        result[source] = enabled
+    return result
+
+
+def normalize_discogs_token(raw: Any) -> str:
+    if not isinstance(raw, str):
+        raise ValueError("'discogs_token' must be a string.")
+    token = raw.strip()
+    if len(token) > 512:
+        raise ValueError("'discogs_token' must be 512 characters or fewer.")
+    return token
+
 
 # Per-field validators keyed by option name. Adding a new option = add to DEFAULT_OPTIONS + here.
 VALIDATORS: dict[str, Callable[[Any], Any]] = {
     "cors_origins": normalize_cors_origins,
+    "enrichment_sources": normalize_enrichment_sources,
+    "discogs_token": normalize_discogs_token,
 }
 
 
@@ -119,6 +151,7 @@ class OptionsStore:
 
         defaults = deepcopy_dict(DEFAULT_OPTIONS)
         defaults["cors_origins"] = _env_default_cors()
+        defaults["discogs_token"] = os.environ.get("DISCOGS_USER_TOKEN", "").strip()
         self._defaults = defaults
 
         loaded = read_json_safe(self.path) if self.path.exists() else None
@@ -128,11 +161,25 @@ class OptionsStore:
             data["cors_origins"] = normalize_cors_origins(data.get("cors_origins", []))
         except ValueError:
             data["cors_origins"] = list(self._defaults["cors_origins"])
+        try:
+            data["enrichment_sources"] = normalize_enrichment_sources(data.get("enrichment_sources", {}))
+        except ValueError:
+            data["enrichment_sources"] = dict(self._defaults["enrichment_sources"])
+        try:
+            data["discogs_token"] = normalize_discogs_token(data.get("discogs_token", ""))
+        except ValueError:
+            data["discogs_token"] = ""
         self._data = data
 
     def get(self) -> dict[str, Any]:
         with self._lock:
-            return deepcopy_dict(self._data)
+            result = deepcopy_dict(self._data)
+            result["discogs_token_configured"] = bool(result.pop("discogs_token", ""))
+            return result
+
+    def discogs_token(self) -> str:
+        with self._lock:
+            return str(self._data.get("discogs_token") or "")
 
     def cors_origins(self) -> list[str]:
         with self._lock:
@@ -154,4 +201,6 @@ class OptionsStore:
 
             write_atomic_json(self.path, updated)
             self._data = updated
-            return deepcopy_dict(self._data)
+            result = deepcopy_dict(self._data)
+            result["discogs_token_configured"] = bool(result.pop("discogs_token", ""))
+            return result

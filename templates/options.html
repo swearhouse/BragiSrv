@@ -86,6 +86,38 @@
         </div>
       </section>
 
+      <section class="card option-card" id="enrichment-option-card">
+        <div class="card-header">
+          <div>
+            <h2 style="margin-bottom:4px;">Metadata services</h2>
+            <p class="muted" style="margin:0;font-size:0.84rem;">Choose which providers are available to Enrich and Manual match.</p>
+          </div>
+          <span id="enrichment-status-badge" class="st-badge st-matched">Services enabled</span>
+        </div>
+        <div class="option-body">
+          <div class="checks checks-col" style="margin-bottom:14px;">
+            <label class="check"><input type="checkbox" id="enrichment-src-deezer" checked> <span>Deezer</span></label>
+            <label class="check"><input type="checkbox" id="enrichment-src-musicbrainz" checked> <span>MusicBrainz</span></label>
+            <label class="check"><input type="checkbox" id="enrichment-src-discogs"> <span>Discogs</span></label>
+          </div>
+          <label for="discogs-token-input" class="option-label">Discogs personal access token</label>
+          <div class="cors-add-bar">
+            <input type="password" id="discogs-token-input" placeholder="Paste token (leave blank to keep current)" autocomplete="new-password" spellcheck="false">
+            <button type="button" id="discogs-token-clear-btn" class="btn btn-ghost">Clear token</button>
+          </div>
+          <div id="discogs-token-status" class="muted-inline" style="font-size:0.76rem;margin-top:5px;">No token configured.</div>
+          <p class="muted-inline" style="font-size:0.76rem;margin-top:8px;">
+            Discogs requires a personal access token. Create one in <a href="https://www.discogs.com/settings/developers" target="_blank" rel="noopener noreferrer" style="color:var(--accent);">Discogs account settings ↗</a>. The token is stored in
+            <code>.bragisrv/options.json</code> on the music share; keep that folder private. It is never returned by the API.
+          </p>
+          <div id="enrichment-feedback" class="cors-feedback" hidden></div>
+          <div class="option-actions">
+            <button type="button" id="enrichment-save-btn" class="btn btn-primary" disabled>Save metadata services</button>
+            <button type="button" id="enrichment-reset-btn" class="btn btn-ghost" disabled>Discard changes</button>
+          </div>
+        </div>
+      </section>
+
       <section class="card option-card" id="auth-option-card">
         <div class="card-header">
           <div>

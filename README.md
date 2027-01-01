@@ -196,13 +196,14 @@ Click a song's **title** in the library list to open its metadata pop-up, then c
 - **Delete permanently** deletes the **MP3 audio file** and its **`.json` sidecar metadata file** from the music share (permanent on NFS — cannot be undone), removes the song from **all playlists** and `bragi-catalog.json`, clears any pending review proposals for it, and stops playback if it is currently playing.
 - **Cancel** (or `Esc`) aborts without deleting anything.
 
-## Metadata enrichment (MusicBrainz + Deezer)
+## Metadata enrichment (Deezer, MusicBrainz + Discogs)
 
-BragiSrv can look up clean song metadata online from **MusicBrainz** and **Deezer** (both free, no API key required) — great for YouTube downloads whose tags only contain a video title and channel name.
+BragiSrv can look up song metadata online from **Deezer**, **MusicBrainz**, and **Discogs** — great for YouTube downloads whose tags only contain a video title and channel name. Deezer and MusicBrainz need no credentials. Discogs requires a personal access token, configured under **Options → Metadata services**.
 
 ### What it fills in
 - **MusicBrainz:** canonical recording title & artists (when overwrite is enabled), studio album title (prefers Official, non-compilation `Album` releases over compilations), release year/date, **genres**, `musicbrainz_recording` / `musicbrainz_release` / `musicbrainz_artist` IDs in `external_ids`. Cover art fallback via **Cover Art Archive**.
-- **Deezer:** `bpm`, `isrc`, high-resolution album cover art (embedded directly into MP3 ID3 `APIC` tags), `deezer_track` / `deezer_album` / `deezer_artist` IDs, track/disc numbers when Deezer's album matches the chosen album, and **album genres** (e.g. `Rock`, `Metal` from Deezer's album record). Genres prefer MusicBrainz when both sources are searched, and fall back to **Deezer genres** on **Deezer-only searches** (uncheck **MusicBrainz**) or whenever MusicBrainz has no genres for a match. Deezer genres are also saved when **Manually matching** via a Deezer result.
+- **Deezer:** `bpm`, `isrc`, high-resolution album cover art (embedded directly into MP3 ID3 `APIC` tags), `deezer_track` / `deezer_album` / `deezer_artist` IDs, track/disc numbers when Deezer's album matches the chosen album, and **album genres** (e.g. `Rock`, `Metal` from Deezer's album record). Genres prefer MusicBrainz when available, then Deezer album genres, then Discogs genres/styles. Manual matches also save genres supplied by the selected provider.
+- **Discogs:** release and track title/artist, album, release date, genres/styles, track number, cover art, and a `discogs_release` ID. Discogs is disabled by default until enabled in Options and a personal access token is configured.
 - **Cross-source consistency & match scoring:** candidates are scored on title similarity (penalizing mismatched live/remix/karaoke/sped-up versions), artist similarity, and duration closeness. It prefers original studio releases over compilations/reissues and never writes a compilation's track number onto a different album's title.
 - **Non-destructive by default:** by default it keeps your existing `title` and `artist` and only fills missing fields (plus replacing YouTube's generic `["Music"]` genre and placeholder upload-date `release_date`, and merging IDs). Check **Overwrite existing title & artist tags** to replace them with canonical values.
 - **Saved match flag & green badge:** matched songs get `"matched": true` (plus `matched_at` and `match_sources`) in `library` metadata on the sidecar — and as a custom `TXXX:BRAGI_MATCH` tag inside the MP3 itself. The BragiSrv library list shows a green **✓ Matched** badge next to matched songs. You can filter via `GET /api/v1/songs?matched=true` or set/clear `{"library": {"matched": true/false}}` via `PATCH`.
@@ -235,7 +236,7 @@ Other details:
 - **Ignore songs you can't find matches for:** click **Ignore** in the review pop-up (shortcut `I`), **Ignore this song** inside manual search, or toggle **Ignore enrich / Ignored ✓** in a song's metadata pop-up. Ignored songs get `library.enrich_ignored = true` (saved in sidecar JSON and MP3 `TXXX:BRAGI_IGNORE`), show a muted **Ignored** badge in the library list, have their pending review proposals cleared, and are **always skipped by bulk Enrich library runs** (even with *Skip songs already matched* unchecked). You can still match ignored songs manually anytime — use the metadata pop-up toggle to unignore them so library runs include them again. (API: `POST /api/v1/songs/<id>/ignore` with `{"ignored": true/false}`, or filter `GET /api/v1/songs?enrich_ignored=true`.)
 - The **Review (N)** button in the Enrich card reopens pending proposals anytime; proposals persist across restarts (`.bragisrv/proposals.json`).
 - **Accept all** is available in the review dialog when you want to accept multiple proposals at once.
-- **Manual match from any song:** click a song's **`⇄`** button in the library list (opens edit-first manual search with no auto-search on open), click **Manual match** in a song's metadata pop-up (available in the metadata pop-up on **Library**, **Playlists**, and **Songs table** pages — on Playlists/Songs it includes Deezer/MusicBrainz source checkboxes and View-saved-metadata round trip), or use the dropdown in the review dialog when the queue is empty. If you *do* want automatic suggestions for that one song, click **Auto-suggest** inside the manual search window on `/`.
+- **Manual match from any song:** click a song's **`⇄`** button in the library list (opens edit-first manual search with no auto-search on open), click **Manual match** in a song's metadata pop-up (available in the metadata pop-up on **Library**, **Playlists**, and **Songs table** pages — source checkboxes and View-saved-metadata round trip are available on Playlists/Songs), or use the dropdown in the review dialog when the queue is empty. If you *do* want automatic suggestions for that one song, click **Auto-suggest** inside the manual search window on `/`.
 - **Genre tags on search candidates:** manual match result rows show **genre pills** (Deezer album genres fetched concurrently; MusicBrainz genres/tags from search results) so you can tell tracks apart by genre before clicking **Use this match**.
 - **No automatic match found:** for single-song searches that find nothing, the review dialog automatically switches to manual search prefilled with the song's title & artist.
 - Want automatic application without review? Pass `"apply": true` in the API request body.
@@ -248,8 +249,8 @@ Other details:
   | `POST /api/v1/enrich/proposals/<proposal_id>/accept` | Apply that proposal to the song (`library.matched=true`, cover art embedded, sidecar & ID3 updated). |
   | `POST /api/v1/enrich/proposals/<proposal_id>/decline` | Dismiss proposal without touching song. |
   | `POST /api/v1/enrich/proposals/accept-all` | Apply all remaining proposals (`{accepted, failed, remaining}`). |
-  | `POST /api/v1/enrich/search` | Search candidates manually. Body: `query` (free text, e.g. `"artist title"`) or `title`+`artist`, `sources` (`["deezer","musicbrainz"]`), `limit` (`8`). Returns `{candidates: [{source, candidate_id, title, artist, album, year, duration, isrc, thumbnail, url, score}], warnings}`. |
-  | `POST /api/v1/songs/<song_id>/match` | Manually apply a specific candidate: `{source: "deezer"\|"musicbrainz", candidate_id: "...", fetch_artwork: true}`. Sets `library.matched=true` and clears pending proposals for that song. |
+  | `POST /api/v1/enrich/search` | Search candidates manually. Body: `query` (free text, e.g. `"artist title"`) or `title`+`artist`, `sources` (`["deezer","musicbrainz","discogs"]`), `limit` (`8`). Returns `{candidates: [{source, candidate_id, title, artist, album, year, duration, isrc, thumbnail, url, score}], warnings}`. |
+  | `POST /api/v1/songs/<song_id>/match` | Manually apply a specific candidate: `{source: "deezer"\|"musicbrainz"\|"discogs", candidate_id: "...", fetch_artwork: true}`. Sets `library.matched=true` and clears pending proposals for that song. |
   | `GET /api/v1/enrich` | List recent enrichment jobs (`{count, active, jobs, active_song_ids}`). |
   | `GET /api/v1/enrich/<job_id>` | Get one job's live progress and recent results. |
   | `POST /api/v1/enrich/<job_id>/cancel` | Cancel a queued/running job. |
@@ -258,6 +259,7 @@ Other details:
 
 - **Environment variables:**
   - `MUSICBRAINZ_USER_AGENT` — override User-Agent sent to MusicBrainz/Cover Art Archive (MusicBrainz asks for `AppName/Version (contact info)`; set your contact email/URL for large runs).
+  - `DISCOGS_USER_TOKEN` — optional Discogs personal access token; can also be added or replaced in Options. The token is stored in `.bragisrv/options.json` and is not exposed by the options API.
   - `ENRICH_MIN_SCORE` — minimum match confidence threshold (`0.1`–`1.0`, default `0.65`).
 
 ## Playlists page (`/playlists`)
@@ -325,7 +327,7 @@ Simple login backed by a **cleartext JSON file** on the music share — **requir
 
 ## Options page (`/options`)
 
-Click **Options** in the top navigation bar (or open **`/options`**) to configure server options. More options will be added here as cards over time.
+Click **Options** in the top navigation bar (or open **`/options`**) to configure server options, including independently enabling Deezer, MusicBrainz, and Discogs. More options will be added here as cards over time.
 
 - **Storage & live apply:** options are stored atomically on the music share at **`.bragisrv/options.json`** (so they survive restarts and Docker rebuilds) and applied **immediately — no server restart needed**.
 - **API & CORS origins (first option):** lets browser apps on other origins (for example a web player at `http://192.168.68.50:5173` or `https://player.example.com`) call BragiSrv's HTTP API and stream audio via `fetch()` directly.

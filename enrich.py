@@ -1,10 +1,11 @@
-"""Online metadata enrichment via Deezer and MusicBrainz.
+"""Online metadata enrichment via Deezer, MusicBrainz, and Discogs.
 
-Combines two free sources without requiring API keys:
+Combines metadata sources:
 - Deezer public API (https://api.deezer.com): ISRC, album link, track/disc numbers, album genres (fallback),
   release date, BPM, cover art (1000x1000), artist IDs.
 - MusicBrainz WS2 (https://musicbrainz.org/ws/2): canonical recording metadata,
   MusicBrainz IDs, genres, release info (strict ~1 request/sec rate limit).
+- Discogs database API: release metadata and styles (requires a personal access token).
 
 Results are written through LibraryStore so sidecars, ID3 tags, embedded cover art,
 and bragi-catalog.json stay in sync.
@@ -41,8 +42,10 @@ from metadata import (
 
 DEEZER_BASE = "https://api.deezer.com"
 MUSICBRAINZ_BASE = "https://musicbrainz.org/ws/2"
+DISCOGS_BASE = "https://api.discogs.com"
 DEFAULT_MB_USER_AGENT = "BragiSrv/1.0 (https://bragisrv.local; contact@bragisrv.local)"
-SUPPORTED_ENRICH_SOURCES = ("deezer", "musicbrainz")
+SUPPORTED_ENRICH_SOURCES = ("deezer", "musicbrainz", "discogs")
+DEFAULT_ENRICH_SOURCES = ("deezer", "musicbrainz")
 
 
 def _dz_genre_names(obj: Any) -> list[str]:
@@ -398,6 +401,8 @@ class MetadataEnricher:
         request_timeout: float = 20.0,
         backoff_seconds: tuple[float, ...] = (4.0, 8.0, 15.0),
         default_min_score: float | None = None,
+        discogs_token: str | None = None,
+        discogs_min_interval: float = 1.2,
         start_worker: bool = True,
     ) -> None:
         self.store = store
@@ -405,6 +410,8 @@ class MetadataEnricher:
         self.mb_user_agent = mb_user_agent or os.environ.get("MUSICBRAINZ_USER_AGENT") or DEFAULT_MB_USER_AGENT
         self.mb_limiter = RateLimiter(mb_min_interval)
         self.dz_limiter = RateLimiter(dz_min_interval)
+        self.discogs_limiter = RateLimiter(discogs_min_interval)
+        self.discogs_token = (discogs_token or os.environ.get("DISCOGS_USER_TOKEN") or "").strip()
         self.request_timeout = request_timeout
         self.backoff_seconds = backoff_seconds
 
@@ -432,6 +439,9 @@ class MetadataEnricher:
 
     # ------------------------------------------------------------ job API
 
+    def set_discogs_token(self, token: str | None) -> None:
+        self.discogs_token = (token or "").strip()
+
     def submit(
         self,
         song_ids: list[str] | None = None,
@@ -444,7 +454,7 @@ class MetadataEnricher:
     ) -> dict[str, Any]:
         import uuid
 
-        src = list(sources) if sources is not None else list(SUPPORTED_ENRICH_SOURCES)
+        src = list(sources) if sources is not None else list(DEFAULT_ENRICH_SOURCES)
         if not src or any(s not in SUPPORTED_ENRICH_SOURCES for s in src):
             raise ValueError(f"'sources' must be a non-empty subset of {list(SUPPORTED_ENRICH_SOURCES)}.")
         # De-duplicate preserving order
@@ -959,6 +969,122 @@ class MetadataEnricher:
         )
         return info, sc, parts, kind
 
+    @staticmethod
+    def _discogs_duration_seconds(value: Any) -> float | None:
+        if not isinstance(value, str) or not value.strip():
+            return None
+        parts = value.strip().split(":")
+        if not all(part.isdigit() for part in parts):
+            return None
+        try:
+            seconds = 0
+            for part in parts:
+                seconds = seconds * 60 + int(part)
+            return float(seconds) if seconds > 0 else None
+        except (TypeError, ValueError):
+            return None
+
+    def _discogs_release_tracks(self, release: dict[str, Any]) -> list[dict[str, Any]]:
+        release_artists = [
+            str(a.get("name")).split(" (")[0]
+            for a in (release.get("artists") or [])
+            if isinstance(a, dict) and a.get("name")
+        ]
+        release_title = release.get("title")
+        release_id = release.get("id")
+        release_date = normalize_upload_date(release.get("released") or release.get("year"))
+        raw_genres = (release.get("styles") or []) + (release.get("genres") or [])
+        genres = list(dict.fromkeys(str(g) for g in raw_genres if isinstance(g, str) and g.strip()))[:8]
+        images = release.get("images") or []
+        cover_url = next(
+            (img.get("uri") for img in images if isinstance(img, dict) and img.get("type") == "primary" and img.get("uri")),
+            None,
+        ) or next((img.get("uri") for img in images if isinstance(img, dict) and img.get("uri")), None)
+        out: list[dict[str, Any]] = []
+        for index, track in enumerate(release.get("tracklist") or []):
+            if not isinstance(track, dict) or not track.get("title"):
+                continue
+            track_artists = [
+                str(a.get("name")).split(" (")[0]
+                for a in (track.get("artists") or [])
+                if isinstance(a, dict) and a.get("name")
+            ] or release_artists
+            pos = track.get("position")
+            try:
+                track_number = int(pos) if pos is not None and str(pos).isdigit() else None
+            except ValueError:
+                track_number = None
+            out.append({
+                "title": track.get("title"),
+                "artist": ", ".join(track_artists) or None,
+                "artists": track_artists,
+                "album": release_title,
+                "release_date": release_date,
+                "genres": genres,
+                "track_number": track_number,
+                "disc_number": None,
+                "duration": self._discogs_duration_seconds(track.get("duration")),
+                "external_ids": {"discogs_release": str(release_id)} if release_id else {},
+                "cover_url": cover_url or release.get("cover_image"),
+                "discogs_release_id": str(release_id) if release_id else None,
+                "discogs_track_index": index,
+                "discogs_position": pos,
+                "url": release.get("uri") or (f"https://www.discogs.com/release/{release_id}" if release_id else None),
+            })
+        return out
+
+    def _smart_discogs_lookup(
+        self,
+        hypotheses: list[dict[str, Any]],
+        expected_duration: float | None,
+        apply_mode: bool,
+        score_min: float,
+        cancel_event: threading.Event | None,
+        on_step: Callable[[str], None] | None,
+        queries_tried: list[str],
+    ) -> tuple[dict[str, Any], float, dict[str, float], str] | None:
+        if not self.discogs_token:
+            raise ValueError("Discogs is enabled but no personal access token is configured in Options.")
+        visited: set[str] = set()
+        best: tuple[float, dict[str, float], dict[str, Any], str] | None = None
+        for hyp in hypotheses[:5]:
+            title = str(hyp.get("title") or "").strip()
+            artist = str(hyp.get("artist") or "").strip()
+            if not title:
+                continue
+            query = " ".join(p for p in (artist, title) if p)
+            queries_tried.append(query)
+            if on_step:
+                on_step(f"Searching Discogs ({title})…")
+            params = urllib.parse.urlencode({"q": query, "type": "release", "per_page": 6})
+            data = self._fetch_json(f"{DISCOGS_BASE}/database/search?{params}", "discogs", cancel_event, max_retries=1)
+            for item in (data or {}).get("results") or []:
+                rid = item.get("id") if isinstance(item, dict) else None
+                if not rid or str(rid) in visited:
+                    continue
+                visited.add(str(rid))
+                release = self._fetch_json(f"{DISCOGS_BASE}/releases/{urllib.parse.quote(str(rid), safe='')}", "discogs", cancel_event, max_retries=1)
+                if not isinstance(release, dict):
+                    continue
+                req = self._step_threshold(hyp, apply_mode, score_min)
+                for track in self._discogs_release_tracks(release):
+                    if not self._step_duration_ok(hyp, track["duration"], expected_duration, apply_mode):
+                        continue
+                    score, parts = self._score_hyp_candidate(
+                        hyp, track["title"], track["artists"], track["duration"], expected_duration,
+                        strict_title=apply_mode,
+                    )
+                    if score >= req and (best is None or score > best[0]):
+                        best = (score, parts, track, str(hyp.get("kind") or "discogs"))
+                if best is not None and best[0] >= 0.9:
+                    break
+            if best is not None and best[0] >= 0.9:
+                break
+        if best is None:
+            return None
+        score, parts, info, kind = best
+        return info, score, parts, kind
+
     def lookup_song(
         self,
         song: dict[str, Any],
@@ -975,7 +1101,7 @@ class MetadataEnricher:
         Works identically for bulk review proposals (apply=False), unreviewed bulk auto-apply
         (apply=True, stricter fallback thresholds), and single-song Auto-suggest.
         """
-        src = sources or list(SUPPORTED_ENRICH_SOURCES)
+        src = sources if sources is not None else list(DEFAULT_ENRICH_SOURCES)
         score_min = self.default_min_score if min_score is None else min_score
         apply_mode = bool(apply)
 
@@ -1000,6 +1126,10 @@ class MetadataEnricher:
         mb_score: float | None = None
         mb_parts: dict[str, float] | None = None
         mb_kind: str | None = None
+        dc_info: dict[str, Any] | None = None
+        dc_score: float | None = None
+        dc_parts: dict[str, float] | None = None
+        dc_kind: str | None = None
 
         if "deezer" in src:
             try:
@@ -1054,11 +1184,25 @@ class MetadataEnricher:
                 except Exception as exc:
                     warnings.append(f"MusicBrainz lookup failed: {exc}")
 
+        if "discogs" in src:
+            try:
+                dc_found = self._smart_discogs_lookup(
+                    hypotheses, expected_duration, apply_mode, score_min, cancel_event, on_step, queries_tried
+                )
+                if dc_found:
+                    dc_info, dc_score, dc_parts, dc_kind = dc_found
+            except _EnrichCancelled:
+                raise
+            except Exception as exc:
+                warnings.append(f"Discogs lookup failed: {exc}")
+
         sources_used: list[str] = []
         if dz_info is not None:
             sources_used.append("deezer")
         if mb_info is not None:
             sources_used.append("musicbrainz")
+        if dc_info is not None:
+            sources_used.append("discogs")
 
         snapshot = self._snapshot_song(song)
         if not sources_used:
@@ -1079,8 +1223,8 @@ class MetadataEnricher:
                 "song_snapshot": snapshot,
             }
 
-        best_score = max([s for s in (dz_score, mb_score) if s is not None] or [0.0])
-        patch, dz_cover_url = self._build_patch(song, dz_info, mb_info, overwrite)
+        best_score = max([s for s in (dz_score, mb_score, dc_score) if s is not None] or [0.0])
+        patch, dz_cover_url = self._build_patch(song, dz_info, mb_info, overwrite, dc_info)
 
         current_art_embedded = bool((song.get("artwork") or {}).get("embedded"))
         cover_urls: list[str] = []
@@ -1090,8 +1234,10 @@ class MetadataEnricher:
             caa_mbid = (mb_info or {}).get("caa_release_mbid")
             if caa_mbid:
                 cover_urls.append(f"https://coverartarchive.org/release/{caa_mbid}/front-500")
+            elif dc_info and dc_info.get("cover_url") and not dz_cover_url:
+                cover_urls.append(dc_info["cover_url"])
 
-        strategy = mb_kind if (mb_info and mb_kind == "isrc") else (dz_kind or mb_kind or "combined")
+        strategy = mb_kind if (mb_info and mb_kind == "isrc") else (dz_kind or mb_kind or dc_kind or "combined")
 
         provenance = {
             "status": "matched",
@@ -1110,11 +1256,14 @@ class MetadataEnricher:
         if mb_score is not None:
             provenance["musicbrainz_score"] = round(mb_score, 3)
             provenance["musicbrainz_match_parts"] = mb_parts
+        if dc_score is not None:
+            provenance["discogs_score"] = round(dc_score, 3)
+            provenance["discogs_match_parts"] = dc_parts
         if warnings:
             provenance["warnings"] = warnings
 
-        core_title = (mb_info.get("title") if mb_info else None) or (dz_info.get("title") if dz_info else None) or title
-        core_artist = (mb_info.get("artist") if mb_info else None) or (dz_info.get("artist") if dz_info else None) or artist
+        core_title = (mb_info.get("title") if mb_info else None) or (dz_info.get("title") if dz_info else None) or (dc_info.get("title") if dc_info else None) or title
+        core_artist = (mb_info.get("artist") if mb_info else None) or (dz_info.get("artist") if dz_info else None) or (dc_info.get("artist") if dc_info else None) or artist
         release_date_val = patch.get("release_date")
 
         return {
@@ -1126,7 +1275,7 @@ class MetadataEnricher:
             "display": {
                 "title": core_title,
                 "artist": core_artist,
-                "album": (patch.get("album") or (dz_info.get("album") if dz_info else None) or (mb_info.get("album") if mb_info else None)),
+                "album": (patch.get("album") or (dz_info.get("album") if dz_info else None) or (mb_info.get("album") if mb_info else None) or (dc_info.get("album") if dc_info else None)),
                 "year": year_from_date(release_date_val) or (year_from_date(patch.get("release_date")) if patch.get("release_date") else None),
             },
             "cover_urls": cover_urls,
@@ -1483,8 +1632,8 @@ class MetadataEnricher:
         limit: int = 8,
         cancel_event: threading.Event | None = None,
     ) -> dict[str, Any]:
-        """Search Deezer and/or MusicBrainz for candidates to manually match a song."""
-        src = list(dict.fromkeys(sources)) if sources else list(SUPPORTED_ENRICH_SOURCES)
+        """Search configured metadata services for candidates to manually match a song."""
+        src = list(dict.fromkeys(sources)) if sources is not None else list(DEFAULT_ENRICH_SOURCES)
         if not src or any(s not in SUPPORTED_ENRICH_SOURCES for s in src):
             raise ValueError(f"'sources' must be a non-empty subset of {list(SUPPORTED_ENRICH_SOURCES)}.")
 
@@ -1619,6 +1768,46 @@ class MetadataEnricher:
             except Exception as exc:
                 warnings.append(f"MusicBrainz search failed: {exc}")
 
+        if "discogs" in src:
+            try:
+                if not self.discogs_token:
+                    raise ValueError("No Discogs personal access token is configured in Options.")
+                q_discogs = q_free or " ".join(p for p in (a_clean, t_clean) if p)
+                params = urllib.parse.urlencode({"q": q_discogs, "type": "release", "per_page": limit_i})
+                data = self._fetch_json(f"{DISCOGS_BASE}/database/search?{params}", "discogs", cancel_event, max_retries=1)
+                seen_releases: set[str] = set()
+                for item in (data or {}).get("results") or []:
+                    rid = item.get("id") if isinstance(item, dict) else None
+                    if not rid or str(rid) in seen_releases:
+                        continue
+                    seen_releases.add(str(rid))
+                    release = self._fetch_json(
+                        f"{DISCOGS_BASE}/releases/{urllib.parse.quote(str(rid), safe='')}",
+                        "discogs", cancel_event, max_retries=1,
+                    )
+                    if not isinstance(release, dict):
+                        continue
+                    for track in self._discogs_release_tracks(release):
+                        score = score_c(track["title"], track["artist"], track["duration"])
+                        candidates.append({
+                            "source": "discogs",
+                            "candidate_id": f"{track['discogs_release_id']}:{track['discogs_track_index']}",
+                            "title": track["title"],
+                            "artist": track["artist"],
+                            "album": track["album"],
+                            "year": year_from_date(track["release_date"]),
+                            "duration": track["duration"],
+                            "isrc": None,
+                            "thumbnail": track["cover_url"],
+                            "url": track["url"],
+                            "score": score,
+                            "genres": track["genres"],
+                        })
+            except _EnrichCancelled:
+                raise
+            except Exception as exc:
+                warnings.append(f"Discogs search failed: {exc}")
+
         # Sort by relevance score descending (stable).
         candidates.sort(key=lambda c: -(c.get("score") or 0.0))
         return {"candidates": candidates, "warnings": warnings}
@@ -1630,7 +1819,7 @@ class MetadataEnricher:
         candidate_id: str,
         fetch_artwork: bool = True,
     ) -> dict[str, Any]:
-        """Manually apply a chosen Deezer track or MusicBrainz recording to a song."""
+        """Manually apply a chosen metadata candidate to a song."""
         if source not in SUPPORTED_ENRICH_SOURCES:
             raise ValueError(f"'source' must be one of {list(SUPPORTED_ENRICH_SOURCES)}.")
         if not isinstance(candidate_id, str) or not candidate_id.strip():
@@ -1659,7 +1848,7 @@ class MetadataEnricher:
                 "method": "manual",
                 "enriched_at": utc_now_iso(),
             }
-        else:
+        elif source == "musicbrainz":
             detail = None
             try:
                 detail = self._mb_get(
@@ -1714,6 +1903,31 @@ class MetadataEnricher:
                 "method": "manual",
                 "enriched_at": utc_now_iso(),
             }
+        else:
+            if not self.discogs_token:
+                raise ValueError("No Discogs personal access token is configured in Options.")
+            try:
+                release_id, track_index_raw = cid.split(":", 1)
+                track_index = int(track_index_raw)
+            except (ValueError, TypeError):
+                raise ValueError("Invalid Discogs candidate ID.")
+            release = self._fetch_json(
+                f"{DISCOGS_BASE}/releases/{urllib.parse.quote(release_id, safe='')}", "discogs", None
+            )
+            tracks = self._discogs_release_tracks(release) if isinstance(release, dict) else []
+            dc_info = next((t for t in tracks if t.get("discogs_track_index") == track_index), None)
+            if dc_info is None:
+                raise LibraryNotFoundError(f"Discogs release track not found: {cid}")
+            patch, cover_url = self._build_patch(song, None, None, overwrite=True, dc=dc_info)
+            if cover_url and fetch_artwork:
+                cover_urls.append(cover_url)
+            prov = {
+                "status": "matched",
+                "sources": ["discogs"],
+                "score": 1.0,
+                "method": "manual",
+                "enriched_at": utc_now_iso(),
+            }
 
         cover_art = self._fetch_cover_from_urls(cover_urls, None, None)
         updated = self.store.apply_enrichment(
@@ -1735,9 +1949,21 @@ class MetadataEnricher:
     def _mb_headers(self) -> dict[str, str]:
         return {"User-Agent": self.mb_user_agent, "Accept": "application/json"}
 
+    def _discogs_headers(self) -> dict[str, str]:
+        headers = {"User-Agent": "BragiSrv/1.0", "Accept": "application/json"}
+        if self.discogs_token:
+            headers["Authorization"] = f"Discogs token={self.discogs_token}"
+        return headers
+
     def _fetch_json(self, url: str, service: str, cancel_event: threading.Event | None, max_retries: int | None = None) -> dict[str, Any] | None:
-        limiter = self.mb_limiter if service == "musicbrainz" else self.dz_limiter
-        headers = self._mb_headers() if service == "musicbrainz" else self._dz_headers()
+        limiter = {
+            "musicbrainz": self.mb_limiter,
+            "discogs": self.discogs_limiter,
+        }.get(service, self.dz_limiter)
+        headers = {
+            "musicbrainz": self._mb_headers,
+            "discogs": self._discogs_headers,
+        }.get(service, self._dz_headers)()
         retries = len(self.backoff_seconds) if max_retries is None else max_retries
         last_status: int | None = None
 
@@ -2222,6 +2448,7 @@ class MetadataEnricher:
         dz: dict[str, Any] | None,
         mb: dict[str, Any] | None,
         overwrite: bool,
+        dc: dict[str, Any] | None = None,
     ) -> tuple[dict[str, Any], str | None]:
         patch: dict[str, Any] = {}
 
@@ -2237,9 +2464,9 @@ class MetadataEnricher:
             return cur is None or cur == "" or (isinstance(cur, list) and not cur)
 
         # Display title & artist: canonical MusicBrainz recording if available, else Deezer.
-        core_title = (mb.get("title") if mb else None) or (dz.get("title") if dz else None)
-        core_artist = (mb.get("artist") if mb else None) or (dz.get("artist") if dz else None)
-        core_artists = (mb.get("artists") if mb and mb.get("artists") else None) or (dz.get("artists") if dz else None)
+        core_title = (mb.get("title") if mb else None) or (dz.get("title") if dz else None) or (dc.get("title") if dc else None)
+        core_artist = (mb.get("artist") if mb else None) or (dz.get("artist") if dz else None) or (dc.get("artist") if dc else None)
+        core_artists = (mb.get("artists") if mb and mb.get("artists") else None) or (dz.get("artists") if dz and dz.get("artists") else None) or (dc.get("artists") if dc else None)
 
         fname_stem = Path(song.get("audio", {}).get("filename") or "").stem
         is_placeholder_title = not current_val("title") or current_val("title") == fname_stem or str(current_val("title")).startswith("trk_")
@@ -2257,8 +2484,9 @@ class MetadataEnricher:
         # falling back to Deezer's album. Never mix a compilation's track number with a studio album title.
         mb_album = (mb or {}).get("album")
         dz_album = (dz or {}).get("album")
-        album_val = mb_album or dz_album
-        album_artist_val = (mb or {}).get("artist") or (dz or {}).get("album_artist")
+        dc_album = (dc or {}).get("album")
+        album_val = mb_album or dz_album or dc_album
+        album_artist_val = (mb or {}).get("artist") or (dz or {}).get("album_artist") or (dc or {}).get("artist")
         if dz_album and not mb_album:
             album_artist_val = (dz or {}).get("album_artist") or album_artist_val
 
@@ -2270,8 +2498,13 @@ class MetadataEnricher:
         # Track/disc positions are only consistent if Deezer's track came from the same album
         # (or if only Deezer matched and album came from Deezer).
         dz_album_matches = bool(dz_album and album_val and text_similarity(dz_album, album_val) >= 0.85)
+        dc_album_matches = bool(dc_album and album_val and text_similarity(dc_album, album_val) >= 0.85)
         dz_track = (dz or {}).get("track_number") if (dz_album_matches or not mb_album) else None
         dz_disc = (dz or {}).get("disc_number") if (dz_album_matches or not mb_album) else None
+        if dz_track is None and (dc_album_matches or not (mb_album or dz_album)):
+            dz_track = (dc or {}).get("track_number")
+        if dz_disc is None and (dc_album_matches or not (mb_album or dz_album)):
+            dz_disc = (dc or {}).get("disc_number")
         if should_set_scalar("track_number", dz_track):
             patch["track_number"] = dz_track
         if should_set_scalar("disc_number", dz_disc):
@@ -2282,13 +2515,14 @@ class MetadataEnricher:
         # Upgrade if current genres are empty or only YouTube's generic "Music".
         mb_genres = (mb or {}).get("genres") or []
         dz_genres = (dz or {}).get("genres") or []
-        genres_val = mb_genres or dz_genres
+        dc_genres = (dc or {}).get("genres") or []
+        genres_val = mb_genres or dz_genres or dc_genres
         cur_genres = [str(g).lower() for g in (current_val("genres") or [])]
         if genres_val and (overwrite or not cur_genres or set(cur_genres) == {"music"}):
             patch["genres"] = genres_val
 
         # Release date: prefer MusicBrainz canonical release / first-release date, else Deezer.
-        release_date = (mb or {}).get("release_date") or (dz or {}).get("release_date")
+        release_date = (mb or {}).get("release_date") or (dz or {}).get("release_date") or (dc or {}).get("release_date")
         upload_date = (song.get("source") or {}).get("upload_date")
         cur_release = current_val("release_date")
         if release_date and (overwrite or not cur_release or cur_release == upload_date):
@@ -2304,6 +2538,7 @@ class MetadataEnricher:
 
         ext_ids: dict[str, Any] = {}
         ext_ids.update((mb or {}).get("external_ids") or {})
+        ext_ids.update((dc or {}).get("external_ids") or {})
         dz_ext = dict((dz or {}).get("external_ids") or {})
         # Only link deezer_album ID when Deezer's album matches the album we stored.
         if dz_ext.get("deezer_album") and not (dz_album_matches or not mb_album):
@@ -2315,5 +2550,5 @@ class MetadataEnricher:
         if (dz or {}).get("extra"):
             patch["extra"] = dz["extra"]
 
-        cover_url = (dz or {}).get("cover_url")
+        cover_url = (dz or {}).get("cover_url") or (dc or {}).get("cover_url")
         return patch, cover_url

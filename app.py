@@ -67,7 +67,10 @@ def create_app(
     )
     manager = manager or DownloadManager(settings, library_store=store)
     manager.library_store = store
-    enricher = enricher or MetadataEnricher(store)
+    options_store = OptionsStore(settings.music_dir)
+    enricher = enricher or MetadataEnricher(store, discogs_token=options_store.discogs_token())
+    if hasattr(enricher, "set_discogs_token"):
+        enricher.set_discogs_token(options_store.discogs_token())
 
     app = Flask(__name__)
     app.config["MAX_CONTENT_LENGTH"] = MAX_REQUEST_BYTES
@@ -77,7 +80,6 @@ def create_app(
     app.extensions["settings"] = settings
     app.extensions["library_store"] = store
     app.extensions["enricher"] = enricher
-    options_store = OptionsStore(settings.music_dir)
     app.extensions["options_store"] = options_store
 
     auth_path = Path(os.environ["AUTH_JSON_FILE"]) if os.environ.get("AUTH_JSON_FILE") else (settings.music_dir / META_DIR_NAME / "auth.json")
@@ -221,6 +223,8 @@ def create_app(
             updated = options_store.update(payload)
         except ValueError as exc:
             return jsonify({"error": str(exc)}), 400
+        if hasattr(enricher, "set_discogs_token"):
+            enricher.set_discogs_token(options_store.discogs_token())
         return jsonify(updated)
 
     # ---------------------------------------------------------- Login / auth
@@ -449,6 +453,7 @@ def create_app(
                     meta = store.get_song(sid)
                     f["title"] = meta.get("title")
                     f["artist"] = meta.get("artist")
+                    f["duration"] = (meta.get("audio") or {}).get("duration")
                     lib_meta = meta.get("library") or {}
                     f["matched"] = bool(lib_meta.get("matched"))
                     f["enrich_ignored"] = bool(lib_meta.get("enrich_ignored"))
@@ -761,7 +766,8 @@ def create_app(
                 raise ValueError("'min_score' must be a number.")
         sources = payload.get("sources")
         if sources is not None and not isinstance(sources, list):
-            raise ValueError("'sources' must be a list of strings ('deezer', 'musicbrainz').")
+            raise ValueError("'sources' must be a list of strings ('deezer', 'musicbrainz', 'discogs').")
+        sources = _enabled_sources(sources)
         song_ids = payload.get("song_ids")
         if song_ids is not None and not isinstance(song_ids, list):
             raise ValueError("'song_ids' must be a list of song IDs.")
@@ -774,6 +780,18 @@ def create_app(
             "min_score": min_score,
             "apply": bool(payload.get("apply", False)),
         }
+
+    def _enabled_sources(requested: list[str] | None) -> list[str]:
+        supported = ("deezer", "musicbrainz", "discogs")
+        if requested is not None and any(not isinstance(s, str) or s not in supported for s in requested):
+            raise ValueError(f"'sources' must contain only {', '.join(supported)}.")
+        enabled_cfg = options_store.get().get("enrichment_sources") or {}
+        enabled = [s for s in supported if enabled_cfg.get(s, False)]
+        selected = enabled if requested is None else [s for s in requested if s in enabled]
+        selected = list(dict.fromkeys(selected))
+        if not selected:
+            raise ValueError("No metadata sources are selected and enabled in Options.")
+        return selected
 
     @app.get("/api/v1/enrich")
     def api_v1_enrich_jobs():
@@ -861,6 +879,7 @@ def create_app(
         except (TypeError, ValueError):
             limit = 8
         try:
+            sources = _enabled_sources(sources)
             result = enricher.manual_search(
                 query=payload.get("query") or None,
                 title=payload.get("title") or None,
@@ -879,6 +898,9 @@ def create_app(
             return jsonify({"error": "Expected a JSON object."}), 400
         source = payload.get("source")
         candidate_id = payload.get("candidate_id")
+        configured_sources = options_store.get().get("enrichment_sources") or {}
+        if not isinstance(source, str) or source not in configured_sources or not configured_sources[source]:
+            return jsonify({"error": "That metadata source is disabled in Options."}), 400
         try:
             updated = enricher.apply_candidate(
                 song_id,

@@ -15,6 +15,14 @@
     saving: false,
     loaded: false,
 
+    enrichmentSaved: { deezer: true, musicbrainz: true, discogs: false },
+    enrichmentDraft: { deezer: true, musicbrainz: true, discogs: false },
+    enrichmentSaving: false,
+    enrichmentLoaded: false,
+    discogsTokenConfigured: false,
+    discogsTokenPending: "",
+    clearDiscogsToken: false,
+
     authSaved: { enabled: false, protect_api: false, users: [] },
     authDraft: { enabled: false, protect_api: false, users: [] },
     authSaving: false,
@@ -49,8 +57,17 @@
     return data;
   }
 
-  function isDirty() {
+  function corsIsDirty() {
     return JSON.stringify(state.saved.cors_origins) !== JSON.stringify(state.draft.cors_origins);
+  }
+
+  function enrichmentIsDirty() {
+    return JSON.stringify(state.enrichmentSaved) !== JSON.stringify(state.enrichmentDraft) ||
+      Boolean(state.discogsTokenPending) || state.clearDiscogsToken;
+  }
+
+  function isDirty() {
+    return corsIsDirty() || enrichmentIsDirty();
   }
 
   function authIsDirty() {
@@ -125,8 +142,8 @@
       badge.className = "st-badge st-matched";
     }
 
-    $("cors-save-btn").disabled = !isDirty() || state.saving || !state.loaded;
-    $("cors-reset-btn").disabled = !isDirty() || state.saving || !state.loaded;
+    $("cors-save-btn").disabled = !corsIsDirty() || state.saving || !state.loaded;
+    $("cors-reset-btn").disabled = !corsIsDirty() || state.saving || !state.loaded;
 
     const exampleOrigin = origins.find((o) => o !== "*") || origins[0] || "http://192.168.68.50:5173";
     const base = location.origin;
@@ -153,9 +170,23 @@
     $("auth-save-btn").disabled = !authIsDirty() || state.authSaving || !state.authLoaded;
     $("auth-reset-btn").disabled = !authIsDirty() || state.authSaving || !state.authLoaded;
 
+    // Metadata services + Discogs credentials
+    const enabledSources = Object.keys(state.enrichmentDraft).filter((source) => state.enrichmentDraft[source]);
+    const eb = $("enrichment-status-badge");
+    eb.textContent = `${enabledSources.length} service${enabledSources.length === 1 ? "" : "s"} enabled`;
+    eb.className = enabledSources.length ? "st-badge st-matched" : "st-badge st-unmatched";
+    $("enrichment-src-deezer").checked = Boolean(state.enrichmentDraft.deezer);
+    $("enrichment-src-musicbrainz").checked = Boolean(state.enrichmentDraft.musicbrainz);
+    $("enrichment-src-discogs").checked = Boolean(state.enrichmentDraft.discogs);
+    $("discogs-token-status").textContent = state.clearDiscogsToken
+      ? "Token will be removed when saved."
+      : (state.discogsTokenConfigured || state.discogsTokenPending ? "A Discogs token is configured." : "No token configured.");
+    $("enrichment-save-btn").disabled = !enrichmentIsDirty() || state.enrichmentSaving || !state.enrichmentLoaded;
+    $("enrichment-reset-btn").disabled = !enrichmentIsDirty() || state.enrichmentSaving || !state.enrichmentLoaded;
+
     // Topbar overall save pill reflects either card.
     const anyDirty = isDirty() || authIsDirty();
-    const anySaving = state.saving || state.authSaving;
+    const anySaving = state.saving || state.enrichmentSaving || state.authSaving;
     const savePill = $("opt-save-pill");
     savePill.textContent = anySaving ? "Saving…" : (anyDirty ? "Unsaved changes" : "Saved ✓");
     savePill.classList.toggle("ok", !anyDirty && !anySaving);
@@ -195,7 +226,7 @@
   }
 
   async function saveOptions() {
-    if (state.saving || !isDirty()) return;
+    if (state.saving || !corsIsDirty()) return;
     state.saving = true;
     hideCorsFeedback();
     renderStatusChrome();
@@ -216,6 +247,35 @@
       showCorsFeedback(err.message, "error");
     } finally {
       state.saving = false;
+      renderStatusChrome();
+    }
+  }
+
+  async function saveEnrichmentOptions() {
+    if (state.enrichmentSaving || !enrichmentIsDirty()) return;
+    state.enrichmentSaving = true;
+    $("enrichment-feedback").hidden = true;
+    renderStatusChrome();
+    const body = { enrichment_sources: clone(state.enrichmentDraft) };
+    if (state.clearDiscogsToken) body.discogs_token = "";
+    else if (state.discogsTokenPending) body.discogs_token = state.discogsTokenPending;
+    try {
+      const updated = await api("/api/v1/options", { method: "PATCH", body });
+      state.enrichmentSaved = clone(updated.enrichment_sources || state.enrichmentDraft);
+      state.enrichmentDraft = clone(state.enrichmentSaved);
+      state.discogsTokenConfigured = Boolean(updated.discogs_token_configured);
+      state.discogsTokenPending = "";
+      state.clearDiscogsToken = false;
+      $("discogs-token-input").value = "";
+      $("enrichment-feedback").textContent = "Metadata service settings saved and active.";
+      $("enrichment-feedback").className = "cors-feedback cors-ok";
+      $("enrichment-feedback").hidden = false;
+    } catch (err) {
+      $("enrichment-feedback").textContent = err.message;
+      $("enrichment-feedback").className = "cors-feedback form-error";
+      $("enrichment-feedback").hidden = false;
+    } finally {
+      state.enrichmentSaving = false;
       renderStatusChrome();
     }
   }
@@ -275,8 +335,13 @@
       const data = await api("/api/v1/options");
       state.saved.cors_origins = (data.cors_origins || []).slice();
       state.draft.cors_origins = (data.cors_origins || []).slice();
+      state.enrichmentSaved = clone(data.enrichment_sources || state.enrichmentSaved);
+      state.enrichmentDraft = clone(state.enrichmentSaved);
+      state.discogsTokenConfigured = Boolean(data.discogs_token_configured);
       state.loaded = true;
+      state.enrichmentLoaded = true;
       renderOriginsList();
+      renderStatusChrome();
     } catch (err) {
       showCorsFeedback(`Could not load options: ${err.message}`, "error");
     }
@@ -353,6 +418,41 @@
       state.draft.cors_origins = state.saved.cors_origins.slice();
       hideCorsFeedback();
       renderOriginsList();
+    });
+
+    const serviceInputs = {
+      deezer: "enrichment-src-deezer",
+      musicbrainz: "enrichment-src-musicbrainz",
+      discogs: "enrichment-src-discogs",
+    };
+    Object.entries(serviceInputs).forEach(([source, id]) => {
+      $(id).addEventListener("change", (ev) => {
+        state.enrichmentDraft[source] = Boolean(ev.target.checked);
+        $("enrichment-feedback").hidden = true;
+        renderStatusChrome();
+      });
+    });
+    $("discogs-token-input").addEventListener("input", (ev) => {
+      state.discogsTokenPending = ev.target.value.trim();
+      if (state.discogsTokenPending) state.clearDiscogsToken = false;
+      $("enrichment-feedback").hidden = true;
+      renderStatusChrome();
+    });
+    $("discogs-token-clear-btn").addEventListener("click", () => {
+      state.discogsTokenPending = "";
+      state.clearDiscogsToken = state.discogsTokenConfigured;
+      $("discogs-token-input").value = "";
+      $("enrichment-feedback").hidden = true;
+      renderStatusChrome();
+    });
+    $("enrichment-save-btn").addEventListener("click", saveEnrichmentOptions);
+    $("enrichment-reset-btn").addEventListener("click", () => {
+      state.enrichmentDraft = clone(state.enrichmentSaved);
+      state.discogsTokenPending = "";
+      state.clearDiscogsToken = false;
+      $("discogs-token-input").value = "";
+      $("enrichment-feedback").hidden = true;
+      renderStatusChrome();
     });
 
     // Auth events
@@ -433,7 +533,8 @@
     document.addEventListener("keydown", (ev) => {
       if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "s") {
         ev.preventDefault();
-        if (isDirty()) saveOptions();
+        if (corsIsDirty()) saveOptions();
+        if (enrichmentIsDirty()) saveEnrichmentOptions();
         if (authIsDirty()) saveAuth();
       }
     });
@@ -442,10 +543,12 @@
   window.BragiOptions = {
     reload: () => { loadOptions(); loadAuth(); },
     save: saveOptions,
+    saveEnrichment: saveEnrichmentOptions,
     saveAuth: saveAuth,
     getDraft: () => state.draft.cors_origins.slice(),
     getSaved: () => state.saved.cors_origins.slice(),
     isDirty,
+    isEnrichmentDirty: enrichmentIsDirty,
     getAuthDraft: () => clone(state.authDraft),
   };
 
