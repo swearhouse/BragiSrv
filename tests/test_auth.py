@@ -47,7 +47,7 @@ def test_auth_disabled_by_default_and_login_redirects_home(auth_env):
     assert r.status_code == 302 and r.headers["Location"].endswith("/")
     # GET auth config returns disabled + empty users
     cfg = c.get("/api/v1/auth").get_json()
-    assert cfg == {"enabled": False, "users": []}
+    assert cfg == {"enabled": False, "protect_api": False, "users": []}
 
 
 def test_enable_users_cleartext_json_login_logout_and_pages(auth_env):
@@ -56,6 +56,7 @@ def test_enable_users_cleartext_json_login_logout_and_pages(auth_env):
     # Enable via API before login (bootstrap when disabled).
     r = c.put("/api/v1/auth", json={
         "enabled": True,
+        "protect_api": True,
         "users": [{"username": "alice", "password": "CleartextPass!42"}, {"username": "bob", "password": "bobpw"}],
     })
     assert r.status_code == 200, r.get_json()
@@ -128,7 +129,7 @@ def test_enable_users_cleartext_json_login_logout_and_pages(auth_env):
 def test_basic_auth_and_cors_preflight_with_login_enabled(auth_env):
     c, mp3, music, settings, store = auth_env["client"], auth_env["mp3"], auth_env["music"], auth_env["settings"], auth_env["store"]
     c.put("/api/v1/options", json={"cors_origins": ["https://webplayer.example"]})
-    c.put("/api/v1/auth", json={"enabled": True, "users": [{"username": "extapp", "password": "apppass"}]})
+    c.put("/api/v1/auth", json={"enabled": True, "protect_api": True, "users": [{"username": "extapp", "password": "apppass"}]})
 
     # Preflight with Authorization header is exempt from login -> includes CORS headers.
     pre = c.options(
@@ -180,13 +181,13 @@ def test_lockout_guard_and_session_invalidation_and_manual_file_edit(auth_env):
     # Disable login via API from alice? Can't (401) — must use Basic auth or disable from file.
     # Manual JSON file edit on share (hand-edited shorthand dict, enabled omitted -> auto-enables on save with users):
     auth_file = music / ".bragisrv" / "auth.json"
-    auth_file.write_text(json.dumps({"users": {"handuser": "handpass"}}), encoding="utf-8")
+    auth_file.write_text(json.dumps({"protect_api": True, "users": {"handuser": "handpass"}}), encoding="utf-8")
 
     # Hot-reloads from file without restart: old Basic creds rejected, new accepted.
     assert c.get("/api/v1/songs", headers={"Authorization": _basic_header("bob", "bobpass")}).status_code == 401
     assert c.get("/api/v1/songs", headers={"Authorization": _basic_header("handuser", "handpass")}).status_code == 200
     cfg = c.get("/api/v1/auth", headers={"Authorization": _basic_header("handuser", "handpass")}).get_json()
-    assert cfg["enabled"] is True and cfg["users"] == [{"username": "handuser", "password": "handpass"}]
+    assert cfg["enabled"] is True and cfg["protect_api"] is True and cfg["users"] == [{"username": "handuser", "password": "handpass"}]
 
     # Setting enabled=false directly in JSON disables login immediately -> open access again.
     auth_file.write_text(json.dumps({"enabled": False, "users": [{"username": "handuser", "password": "handpass"}]}), encoding="utf-8")
@@ -210,11 +211,12 @@ def test_default_admin_admin_created_and_enforced_on_fresh_share(tmp_path, base_
     raw = auth_file.read_text(encoding="utf-8")
     assert '"admin"' in raw
     cfg = json.loads(raw)
-    assert cfg == {"enabled": True, "users": [{"username": "admin", "password": "admin"}]}
+    assert cfg == {"enabled": True, "protect_api": False, "users": [{"username": "admin", "password": "admin"}]}
 
     # Site and API require auth out of the box.
     assert c.get("/").status_code == 302 and "/login" in c.get("/").headers["Location"]
-    assert c.get("/api/v1/songs").status_code == 401
+    assert c.get("/api/v1/auth").status_code == 401
+    assert c.get("/api/v1/songs").status_code == 200  # phone API open by default (protect_api=false)
     assert c.get("/healthz").status_code == 200
 
     # Log in with initial admin/admin -> works.
@@ -225,6 +227,8 @@ def test_default_admin_admin_created_and_enforced_on_fresh_share(tmp_path, base_
     # Changing password in JSON file works live (Basic auth verifies against new cleartext password).
     auth_file.write_text(json.dumps({"enabled": True, "users": [{"username": "admin", "password": "changed123"}]}), encoding="utf-8")
     c_clean = app.test_client()  # no session cookie — tests Basic auth directly
+    # Test Basic auth enforcement on protected auth endpoint (always protected) or with protect_api=true:
+    c_clean.put("/api/v1/auth", json={"protect_api": True}, headers={"Authorization": _basic_header("admin", "changed123")})
     assert c_clean.get("/api/v1/songs", headers={"Authorization": _basic_header("admin", "admin")}).status_code == 401
     assert c_clean.get("/api/v1/songs", headers={"Authorization": _basic_header("admin", "changed123")}).status_code == 200
     # New logins also require the new password now.
@@ -249,3 +253,50 @@ def test_existing_auth_json_never_overwritten_by_default(tmp_path, base_mp3_byte
     # Login stays disabled (as saved in JSON) and file untouched.
     assert c.get("/api/v1/songs").status_code == 200
     assert json.loads(auth_file.read_text(encoding="utf-8")) == custom
+
+
+def test_protect_api_false_keeps_website_protected_but_phone_api_open(auth_env):
+    c, app, music, mp3, store = auth_env["client"], auth_env["app"], auth_env["music"], auth_env["mp3"], auth_env["store"]
+    r = c.put("/api/v1/auth", json={
+        "enabled": True,
+        "protect_api": False,
+        "users": [{"username": "admin", "password": "sitepass"}],
+    })
+    assert r.status_code == 200
+    assert r.get_json()["protect_api"] is False
+    disk = json.loads((music / ".bragisrv" / "auth.json").read_text(encoding="utf-8"))
+    assert disk["protect_api"] is False
+
+    # Fresh cookie-less client acting as a phone app (never logs in).
+    phone = app.test_client()
+
+    # Website pages redirect to login.
+    for page in ("/", "/playlists", "/songs", "/options"):
+        res = phone.get(page)
+        assert res.status_code == 302 and "/login" in res.headers["Location"], page
+
+    # API catalog, songs, playlists, artwork & audio streaming all work without login.
+    assert phone.get("/api/v1/songs").status_code == 200
+    assert phone.get("/api/v1/catalog").status_code == 200
+    assert phone.get("/api/v1/playlists").status_code == 200
+    assert phone.get(f"/media/{mp3.name}").status_code == 200
+    # Non-GET API like played counter also works for sync from phone.
+    sid = store.list_songs()[0][0]["id"]
+    assert phone.post(f"/api/v1/songs/{sid}/played", json={"increment": 1}).status_code == 200
+
+    # Sensitive user-settings API stays protected even when API is open.
+    assert phone.get("/api/v1/auth").status_code == 401
+    assert phone.put("/api/v1/auth", json={"enabled": False, "users": []}).status_code == 401
+
+    # Toggle protect_api on via authenticated API -> API now requires credentials too.
+    assert c.post("/login", data={"username": "admin", "password": "sitepass"}).status_code == 302
+    r_on = c.put("/api/v1/auth", json={"protect_api": True})
+    assert r_on.status_code == 200
+    assert phone.get("/api/v1/songs").status_code == 401
+    assert phone.get(f"/media/{mp3.name}").status_code == 401
+    # Still open immediately when switched back off by editing JSON directly.
+    auth_file = music / ".bragisrv" / "auth.json"
+    data = json.loads(auth_file.read_text(encoding="utf-8"))
+    data["protect_api"] = False
+    auth_file.write_text(json.dumps(data), encoding="utf-8")
+    assert phone.get("/api/v1/songs").status_code == 200

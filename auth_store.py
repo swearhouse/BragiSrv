@@ -79,6 +79,7 @@ class AuthStore:
     def _write_initial_default_locked(self) -> None:
         doc = {
             "enabled": True,
+            "protect_api": False,
             "users": [{"username": self.DEFAULT_USERNAME, "password": self.DEFAULT_PASSWORD}],
         }
         try:
@@ -99,7 +100,7 @@ class AuthStore:
     @staticmethod
     def _normalize_doc(loaded: Any) -> dict[str, Any]:
         if not isinstance(loaded, dict):
-            return {"enabled": False, "users": []}
+            return {"enabled": False, "protect_api": False, "users": []}
 
         # Support {"username": "...", "password": "..."} single-user shorthand on load too.
         if "users" not in loaded and "username" in loaded:
@@ -116,7 +117,8 @@ class AuthStore:
         # Never lock everyone out with an empty user list.
         if not users:
             enabled = False
-        return {"enabled": enabled, "users": users}
+        protect_api = bool(loaded.get("protect_api", False))
+        return {"enabled": enabled, "protect_api": protect_api, "users": users}
 
     def _load_from_disk_locked(self, force: bool = False) -> None:
         sig = self._file_sig()
@@ -127,7 +129,7 @@ class AuthStore:
                 # Fresh share / missing file at startup: create cleartext admin/admin file and require login.
                 self._write_initial_default_locked()
             else:
-                self._config = {"enabled": False, "users": []}
+                self._config = {"enabled": False, "protect_api": False, "users": []}
                 self._sig = None
             return
         loaded = read_json_safe(self.path)
@@ -147,6 +149,7 @@ class AuthStore:
             self._load_from_disk_locked(force=False)
             return {
                 "enabled": bool(self._config["enabled"]),
+                "protect_api": bool(self._config.get("protect_api", False)),
                 "users": [dict(u) for u in self._config["users"]],
             }
 
@@ -154,6 +157,11 @@ class AuthStore:
         with self._lock:
             self._load_from_disk_locked(force=False)
             return bool(self._config["enabled"] and self._config["users"])
+
+    def protect_api_enabled(self) -> bool:
+        with self._lock:
+            self._load_from_disk_locked(force=False)
+            return bool(self._config.get("protect_api", False))
 
     def valid_usernames(self) -> set[str]:
         with self._lock:
@@ -180,7 +188,8 @@ class AuthStore:
             enabled = bool(payload["enabled"]) if "enabled" in payload else current["enabled"]
             if enabled and not users:
                 raise ValueError("Cannot enable login with zero users — add at least one user or disable login.")
-            new_cfg = {"enabled": enabled, "users": users}
+            protect_api = bool(payload["protect_api"]) if "protect_api" in payload else bool(current.get("protect_api", False))
+            new_cfg = {"enabled": enabled, "protect_api": protect_api, "users": users}
             write_atomic_json(self.path, new_cfg)
             self._config = new_cfg
             self._sig = self._file_sig()

@@ -265,6 +265,12 @@ def create_app(
         if ba and ba.username and auth_store.verify(ba.username, ba.password):
             return None
 
+        # Optionally keep API & audio streaming open for phone/player apps while site pages require login.
+        is_api_like = p.startswith(("/api/", "/media/", "/schemas/"))
+        is_auth_admin = p == "/api/v1/auth" or p.startswith("/api/v1/auth/")
+        if is_api_like and not is_auth_admin and not auth_store.protect_api_enabled():
+            return None
+
         return _unauthorized_response()
 
     @app.route("/login", methods=["GET", "POST"])

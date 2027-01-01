@@ -101,9 +101,15 @@
             You can manage users here or edit that JSON file directly — file edits apply automatically. External apps/scripts can use HTTP Basic auth. Fresh installs start with login enabled as <code>admin</code> / <code>admin</code> — change it here or in the JSON file.
           </p>
 
-          <label class="check" style="display:flex;align-items:center;gap:8px;margin-bottom:12px;cursor:pointer;">
+          <label class="check" style="display:flex;align-items:center;gap:8px;margin-bottom:8px;cursor:pointer;">
             <input type="checkbox" id="auth-enabled" style="margin:0;">
-            <span><strong>Require login</strong> to access pages and the API</span>
+            <span><strong>Require login</strong> to access the BragiSrv website</span>
+          </label>
+          <label class="check" style="display:flex;align-items:flex-start;gap:8px;margin-bottom:12px;cursor:pointer;" title="When off, phone/player apps can call the API without credentials while website pages still require login.">
+            <input type="checkbox" id="auth-protect-api" style="margin:3px 0 0;">
+            <span>Also require login for the API &amp; audio streaming (<code>/api</code>, <code>/media</code>)
+              <div class="muted-inline" style="font-size:0.75rem;margin-top:2px;">Leave <strong>unchecked</strong> for phone/player apps that can't send a username/password. (<code>/api/v1/auth</code> user settings always require login.)</div>
+            </span>
           </label>
 
           <label class="option-label">Users</label>

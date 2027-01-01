@@ -302,7 +302,7 @@ Open any song's **metadata pop-up** (click its title on Library `/`, Playlists `
 
 Simple login backed by a **cleartext JSON file** on the music share — **required by default** on a fresh install/share.
 
-- **Initial login:** when `.bragisrv/auth.json` does not exist yet, BragiSrv creates it as `admin` / `admin` (`{"enabled": true, "users": [{"username": "admin", "password": "admin"}]}`) and immediately requires login. Change it on `/options` or edit `auth.json` directly (set `"enabled": false` in `auth.json` to turn login off).
+- **Initial login:** when `.bragisrv/auth.json` does not exist yet, BragiSrv creates it as `admin` / `admin` (`{"enabled": true, "protect_api": false, "users": [{"username": "admin", "password": "admin"}]}`) and immediately requires login. Change it on `/options` or edit `auth.json` directly (set `"enabled": false` in `auth.json` to turn login off).
 - **Existing `auth.json` is never overwritten:** if you already created a users file (or set `"enabled": false`), BragiSrv respects it on restart. Set env `AUTH_DEFAULT_ENABLED=0` to prevent auto-creating an enabled admin file on a fresh share (starts with login off).
 
 - **Set up via UI:** open **Options → Authentication (username & password)**, add one or more users, click **Save users & login settings**, then follow **Open login page**. A **Log out** link appears in the top bar once signed in.
@@ -310,6 +310,7 @@ Simple login backed by a **cleartext JSON file** on the music share — **requir
   ```json
   {
     "enabled": true,
+    "protect_api": false,
     "users": [
       { "username": "admin", "password": "yourpassword" },
       { "username": "second", "password": "otherpass" }
@@ -317,8 +318,8 @@ Simple login backed by a **cleartext JSON file** on the music share — **requir
   }
   ```
   Shorthand forms are also accepted on load (`{"users": {"admin": "yourpassword"}}` or a single `{"username": "admin", "password": "..."}`), and `enabled` defaults to `true` when `users` is non-empty. **Changes to `auth.json` are hot-reloaded automatically (no restart needed)** as long as file mtime/size changes.
-- **What is protected when enabled:** all pages (`/`, `/playlists`, `/songs`, `/options` — unauthenticated browsers are redirected to `/login?next=…`) and API/media/schema endpoints (return `401` JSON). Always open without login: `/login`, `/logout`, `/healthz` (keeps Docker healthchecks working), `/static/…`, and CORS preflight `OPTIONS` requests.
-- **External apps / scripts:** send **HTTP Basic auth** (`Authorization: Basic <base64(user:pass)>`) or log in via session cookie (`POST /login`). Works together with CORS origins on `/options` (just include the allowed web origin in CORS settings too).
+- **What is protected when enabled:** all website pages (`/`, `/playlists`, `/songs`, `/options` — unauthenticated browsers are redirected to `/login?next=…`). By default `"protect_api": false` so **the API & audio streaming stay open for phone/player apps** while only the website requires login. Set `"protect_api": true` in `auth.json` (or tick **Also require login for the API & audio streaming** on `/options`) to also require login on `/api/...`, `/media/...`, `/schemas/...` (`401` JSON). `/api/v1/auth` (user/password settings) **always** requires login regardless. Always open without login: `/login`, `/logout`, `/healthz` (keeps Docker healthchecks working), `/static/…`, and CORS preflight `OPTIONS` requests.
+- **External apps / scripts:** when `"protect_api": false` (default), phone/player apps can call the API with no credentials at all. If you enable `"protect_api": true`, send **HTTP Basic auth** (`Authorization: Basic <base64(user:pass)>`) or log in via session cookie (`POST /login`). Works together with CORS origins on `/options` (just include the allowed web origin in CORS settings too).
 - **Anti-lockout & recovery:** login refuses to turn on with zero users, and removing a user immediately invalidates their session. If you forget your password or get locked out, edit `auth.json` on the share and set `"enabled": false` (or fix the password) — applies immediately.
 - **Cleartext warning:** passwords are stored and returned unencrypted in `auth.json` (and served over plain HTTP unless behind a TLS proxy) by design. Keep `MUSIC_DIR/.bragisrv` private and use on a trusted LAN.
 

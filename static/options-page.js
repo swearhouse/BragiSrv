@@ -15,8 +15,8 @@
     saving: false,
     loaded: false,
 
-    authSaved: { enabled: false, users: [] },
-    authDraft: { enabled: false, users: [] },
+    authSaved: { enabled: false, protect_api: false, users: [] },
+    authDraft: { enabled: false, protect_api: false, users: [] },
     authSaving: false,
     authLoaded: false,
   };
@@ -149,6 +149,7 @@
     }
 
     $("auth-enabled").checked = Boolean(state.authDraft.enabled);
+    $("auth-protect-api").checked = Boolean(state.authDraft.protect_api);
     $("auth-save-btn").disabled = !authIsDirty() || state.authSaving || !state.authLoaded;
     $("auth-reset-btn").disabled = !authIsDirty() || state.authSaving || !state.authLoaded;
 
@@ -238,9 +239,13 @@
     try {
       const updated = await api("/api/v1/auth", {
         method: "PUT",
-        body: { enabled: Boolean(state.authDraft.enabled), users: clone(state.authDraft.users) },
+        body: {
+          enabled: Boolean(state.authDraft.enabled),
+          protect_api: Boolean(state.authDraft.protect_api),
+          users: clone(state.authDraft.users),
+        },
       });
-      state.authSaved = clone({ enabled: updated.enabled, users: updated.users || [] });
+      state.authSaved = clone({ enabled: updated.enabled, protect_api: Boolean(updated.protect_api), users: updated.users || [] });
       state.authDraft = clone(state.authSaved);
       renderAuthUsersList();
       showAuthFeedback(
@@ -284,7 +289,7 @@
   async function loadAuth() {
     try {
       const data = await api("/api/v1/auth");
-      state.authSaved = clone({ enabled: Boolean(data.enabled), users: data.users || [] });
+      state.authSaved = clone({ enabled: Boolean(data.enabled), protect_api: Boolean(data.protect_api), users: data.users || [] });
       state.authDraft = clone(state.authSaved);
       state.authLoaded = true;
       renderAuthUsersList();
@@ -353,6 +358,12 @@
     // Auth events
     $("auth-enabled").addEventListener("change", (ev) => {
       state.authDraft.enabled = Boolean(ev.target.checked);
+      hideAuthFeedback();
+      renderStatusChrome();
+    });
+
+    $("auth-protect-api").addEventListener("change", (ev) => {
+      state.authDraft.protect_api = Boolean(ev.target.checked);
       hideAuthFeedback();
       renderStatusChrome();
     });
