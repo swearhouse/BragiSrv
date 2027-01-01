@@ -1419,6 +1419,7 @@ function renderManualSavedView() {
       ${metaRow("Title", plain(s.title))}
       ${metaRow("Artist", plain(s.artist))}
       ${metaRow("Album", plain(s.album))}
+      ${metaRow("Year", plain(s.year))}
       ${metaRow("ISRC", plain(s.isrc))}
       ${metaRow("BPM", plain(s.bpm))}
       ${metaRow("Matched", yesNo(s.library ? s.library.matched : true))}

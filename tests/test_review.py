@@ -84,7 +84,6 @@ class MultiCandidateHttp(FakeEnrichHttp):
                         "bpm": 140,
                         "track_position": 4,
                         "disk_number": 1,
-                        "release_date": "2010-06-01",
                         "artist": {"id": 99, "name": "Deezer Picked Artist"},
                         "album": {
                             "id": 888,
@@ -94,6 +93,14 @@ class MultiCandidateHttp(FakeEnrichHttp):
                             "cover_medium": self.cover_url,
                             "artist": {"id": 99, "name": "Deezer Picked Artist"},
                         },
+                    }
+                ).encode(), {}
+            if parsed.path == "/album/888":
+                return 200, json.dumps(
+                    {
+                        "id": 888,
+                        "title": "Deezer Picked Album",
+                        "release_date": "2010-06-01",
                     }
                 ).encode(), {}
         return super().__call__(url, headers, timeout)
@@ -273,6 +280,8 @@ def test_manual_match_specific_musicbrainz_candidate(review_env):
     SONG_VALIDATOR.validate(song)
     assert song["title"] == "Alternate Version Title"
     assert song["album"] == "Alternate Studio Album"
+    assert song["release_date"] == "1995-05-05"
+    assert song["year"] == 1995
     assert song["genres"] == ["Rock"]
     assert song["external_ids"]["musicbrainz_recording"] == "mb-rec-alt"
     assert song["external_ids"]["musicbrainz_release"] == "mb-rel-studio" or song["external_ids"]["musicbrainz_release"] == "mb-rel-alt"
@@ -298,6 +307,8 @@ def test_manual_match_specific_deezer_candidate_and_clears_pending_proposal(revi
     assert updated["title"] == "Deezer Manual Choice"
     assert updated["artist"] == "Deezer Picked Artist"
     assert updated["album"] == "Deezer Picked Album"
+    assert updated["release_date"] == "2010-06-01"
+    assert updated["year"] == 2010
     assert updated["bpm"] == 140
     assert updated["isrc"] == "DZALT999"
     assert updated["external_ids"]["deezer_track"] == "7777"

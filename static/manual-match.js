@@ -250,6 +250,7 @@
           ${metaRow("Title", plain(updated.title))}
           ${metaRow("Artist", plain(updated.artist))}
           ${metaRow("Album", plain(updated.album))}
+          ${metaRow("Year", plain(updated.year))}
           ${metaRow("Genres", chips(updated.genres))}
           ${metaRow("ISRC", plain(updated.isrc))}
           ${metaRow("BPM", plain(updated.bpm))}

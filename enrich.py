@@ -873,7 +873,8 @@ class MetadataEnricher:
         fin_sc, fin_parts = self._score_hyp_candidate(best_hyp, chosen_full.get("title"), cand_artists, chosen_full.get("duration"), expected_duration, strict_title=apply_mode)
 
         dz_info = self._normalize_deezer(chosen_full)
-        dz_info["genres"] = self._deezer_album_genres(chosen_full, cancel_event)
+        dz_info["genres"], album_release_date = self._deezer_album_metadata(chosen_full, cancel_event)
+        dz_info["release_date"] = dz_info.get("release_date") or album_release_date
         return dz_info, fin_sc, fin_parts, kind, queries_tried
 
     def _smart_mb_text_lookup(
@@ -1646,7 +1647,8 @@ class MetadataEnricher:
             if not isinstance(full, dict) or not full.get("id"):
                 raise LibraryNotFoundError(f"Deezer track not found: {cid}")
             dz_info = self._normalize_deezer(full)
-            dz_info["genres"] = self._deezer_album_genres(full, None)
+            dz_info["genres"], album_release_date = self._deezer_album_metadata(full, None)
+            dz_info["release_date"] = dz_info.get("release_date") or album_release_date
             patch, cover_url = self._build_patch(song, dz_info, None, overwrite=True)
             if cover_url and fetch_artwork:
                 cover_urls.append(cover_url)
@@ -1852,7 +1854,8 @@ class MetadataEnricher:
         finalists.sort(key=finalist_rank)
         _date_str, best_score, best_parts, chosen_full = finalists[0]
         dz_info = self._normalize_deezer(chosen_full)
-        dz_info["genres"] = self._deezer_album_genres(chosen_full, cancel_event)
+        dz_info["genres"], album_release_date = self._deezer_album_metadata(chosen_full, cancel_event)
+        dz_info["release_date"] = dz_info.get("release_date") or album_release_date
         return dz_info, best_score, best_parts
 
     @staticmethod
@@ -1866,22 +1869,31 @@ class MetadataEnricher:
             pen += 1.0
         return pen
 
-    def _deezer_album_genres(self, full: dict[str, Any], cancel_event: threading.Event | None) -> list[str]:
-        """Fetch Deezer genres for a track's album (best-effort, never breaks a match)."""
-        inline = _dz_genre_names(full) or _dz_genre_names(full.get("album"))
-        if inline:
-            return inline
+    def _deezer_album_metadata(
+        self, full: dict[str, Any], cancel_event: threading.Event | None
+    ) -> tuple[list[str], str | None]:
+        """Fetch album genres and release date when missing on a Deezer track."""
+        album_obj = full.get("album") if isinstance(full.get("album"), dict) else {}
+        inline_genres = _dz_genre_names(full) or _dz_genre_names(album_obj)
+        inline_release_date = normalize_upload_date(full.get("release_date") or album_obj.get("release_date"))
+        if inline_genres and inline_release_date:
+            return inline_genres, inline_release_date
         album_id = (full.get("album") or {}).get("id") if isinstance(full.get("album"), dict) else None
         if not album_id:
-            return []
+            return inline_genres, inline_release_date
         url = f"{DEEZER_BASE}/album/{urllib.parse.quote(str(album_id), safe='')}"
         try:
             album = self._fetch_json(url, "deezer", cancel_event, max_retries=0)
         except _EnrichCancelled:
             raise
         except Exception:
-            return []
-        return _dz_genre_names(album)
+            return inline_genres, inline_release_date
+        if not isinstance(album, dict):
+            return inline_genres, inline_release_date
+        return (
+            _dz_genre_names(album) or inline_genres,
+            normalize_upload_date(album.get("release_date")) or inline_release_date,
+        )
 
     @staticmethod
     def _normalize_deezer(full: dict[str, Any]) -> dict[str, Any]:
@@ -1926,7 +1938,7 @@ class MetadataEnricher:
             "album_artist": (album_obj.get("artist") or {}).get("name") or artist_name,
             "track_number": full.get("track_position") if isinstance(full.get("track_position"), int) and full["track_position"] > 0 else None,
             "disc_number": full.get("disk_number") if isinstance(full.get("disk_number"), int) and full["disk_number"] > 0 else None,
-            "release_date": normalize_upload_date(full.get("release_date")),
+            "release_date": normalize_upload_date(full.get("release_date") or album_obj.get("release_date")),
             "genres": _dz_genre_names(full) or _dz_genre_names(album_obj),
             "isrc": full.get("isrc") or None,
             "bpm": round(float(bpm), 2) if bpm is not None else None,
