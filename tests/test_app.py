@@ -163,11 +163,22 @@ class FakeYoutubeDL:
         return fp
 
 
+class FailOnceYoutubeDL(FakeYoutubeDL):
+    attempts = 0
+
+    def extract_info(self, url: str, download=True):
+        if "retryonce" in url and self.__class__.attempts == 0:
+            self.__class__.attempts += 1
+            raise yt_dlp.utils.DownloadError("Temporary YouTube error")
+        return super().extract_info(url, download=download)
+
+
 @pytest.fixture(autouse=True)
 def reset_fake_state():
     FakeYoutubeDL.active_count = 0
     FakeYoutubeDL.peak_active = 0
     FakeYoutubeDL.opts_log.clear()
+    FailOnceYoutubeDL.attempts = 0
     yield
 
 
@@ -389,6 +400,25 @@ def test_failed_download_reports_error(client):
     assert "Video unavailable" in done["error"]
 
 
+def test_retry_failed_download(client, manager):
+    manager._ydl_factory = FailOnceYoutubeDL
+    r = client.post("/api/download", json={"url": "https://youtu.be/retryonce"})
+    job_id = r.get_json()["jobs"][0]["id"]
+    failed = wait_for_job(client, job_id)
+    assert failed["status"] == "error"
+    assert failed["error"] == "Temporary YouTube error"
+
+    retry = client.post(f"/api/jobs/{job_id}/retry")
+    assert retry.status_code == 202
+    assert retry.get_json()["job"]["id"] == job_id
+    assert retry.get_json()["job"]["status"] == "queued"
+
+    done = wait_for_job(client, job_id)
+    assert done["status"] == "completed"
+    assert done["files"] == ["trk_retryonce.mp3"]
+    assert client.post(f"/api/jobs/{job_id}/retry").status_code == 404
+
+
 def test_cancel_running_job(client):
     r = client.post("/api/download", json={"url": "https://youtu.be/slowvideo1"})
     job_id = r.get_json()["jobs"][0]["id"]
@@ -452,8 +482,8 @@ def test_concurrency_respects_max_workers(tmp_path):
     assert FakeYoutubeDL.peak_active == 2
 
 
-def test_clear_finished_keeps_active(tmp_path):
-    settings = Settings(music_dir=tmp_path / "music", max_workers=1)
+def test_clear_finished_only_removes_successful_jobs_and_keeps_active(tmp_path):
+    settings = Settings(music_dir=tmp_path / "music", max_workers=2)
     manager = DownloadManager(settings, ydl_factory=FakeYoutubeDL)
     app = create_app(settings=settings, manager=manager, background_scan=False)
     app.testing = True
@@ -461,11 +491,9 @@ def test_clear_finished_keeps_active(tmp_path):
 
     r1 = client.post("/api/download", json={"url": "https://youtu.be/slow_keep"})
     keep_id = r1.get_json()["jobs"][0]["id"]
-    time.sleep(0.05)
     r2 = client.post("/api/download", json={"url": "https://youtu.be/done_remove"})
-    remove_id = r2.get_json()["jobs"][0]["id"]
-    # Second job is queued behind slow_keep, so cancel it to make it terminal.
-    client.post(f"/api/jobs/{remove_id}/cancel")
+    success_id = r2.get_json()["jobs"][0]["id"]
+    assert wait_for_job(client, success_id)["status"] == "completed"
 
     resp = client.post("/api/jobs/clear")
     assert resp.status_code == 200
@@ -474,7 +502,34 @@ def test_clear_finished_keeps_active(tmp_path):
     jobs = client.get("/api/jobs").get_json()["jobs"]
     ids = [j["id"] for j in jobs]
     assert keep_id in ids
-    assert remove_id not in ids
+    assert success_id not in ids
+
+
+def test_clear_errors_only_removes_failed_jobs(client):
+    success_response = client.post("/api/download", json={"url": "https://youtu.be/clear_success"})
+    error_response = client.post("/api/download", json={"url": "https://youtu.be/fail_clear"})
+    cancelled_response = client.post("/api/download", json={"url": "https://youtu.be/slow_clear"})
+    success_id = success_response.get_json()["jobs"][0]["id"]
+    error_id = error_response.get_json()["jobs"][0]["id"]
+    cancelled_id = cancelled_response.get_json()["jobs"][0]["id"]
+
+    assert wait_for_job(client, success_id)["status"] == "completed"
+    assert wait_for_job(client, error_id)["status"] == "error"
+    assert client.post(f"/api/jobs/{cancelled_id}/cancel").status_code == 200
+    assert wait_for_job(client, cancelled_id)["status"] == "cancelled"
+
+    clear_success = client.post("/api/jobs/clear")
+    assert clear_success.get_json()["removed"] == 1
+    remaining = {job["id"]: job["status"] for job in client.get("/api/jobs").get_json()["jobs"]}
+    assert success_id not in remaining
+    assert remaining[error_id] == "error"
+    assert remaining[cancelled_id] == "cancelled"
+
+    clear_errors = client.post("/api/jobs/clear-errors")
+    assert clear_errors.get_json()["removed"] == 1
+    remaining_ids = {job["id"] for job in client.get("/api/jobs").get_json()["jobs"]}
+    assert error_id not in remaining_ids
+    assert remaining_ids == {cancelled_id}
 
 
 # ------------------------------------------------------------- Library/media

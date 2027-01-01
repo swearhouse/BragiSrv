@@ -2001,6 +2001,16 @@ body.player-open .toast {
 
 .affixed-section.affixed-queue .card-header {
   margin-bottom: 12px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+
+.queue-actions,
+.job-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
 }
 
 

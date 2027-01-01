@@ -438,9 +438,40 @@ class DownloadManager:
                 job.finished_at = time.time()
             return True
 
+    def retry(self, job_id: str) -> dict[str, Any] | None:
+        """Requeue a failed job, keeping its ID and original download options."""
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None or job.status != "error":
+                return None
+
+            job.status = "queued"
+            job.progress = 0.0
+            job.speed = None
+            job.eta = None
+            job.files.clear()
+            job.error = None
+            job.warnings.clear()
+            job.errors_log.clear()
+            job.new_bitrate = None
+            job.playlist_index = None
+            job.playlist_count = None
+            job.started_at = None
+            job.finished_at = None
+            job.cancel_event.clear()
+            self._queue.put(job.id)
+            return job.to_dict()
+
     def clear_finished(self) -> int:
         with self._lock:
-            to_remove = [jid for jid, job in self._jobs.items() if job.status in TERMINAL_STATUSES]
+            to_remove = [jid for jid, job in self._jobs.items() if job.status == "completed"]
+            for jid in to_remove:
+                del self._jobs[jid]
+            return len(to_remove)
+
+    def clear_errors(self) -> int:
+        with self._lock:
+            to_remove = [jid for jid, job in self._jobs.items() if job.status == "error"]
             for jid in to_remove:
                 del self._jobs[jid]
             return len(to_remove)

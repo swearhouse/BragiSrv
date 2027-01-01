@@ -103,7 +103,13 @@ async function api(url, options = {}) {
     opts.headers["Content-Type"] = "application/json";
     opts.body = JSON.stringify(opts.body);
   }
-  const res = await fetch(url, opts);
+  const isGet = String(opts.method || "GET").toUpperCase() === "GET";
+  let res = await fetch(url, opts);
+  // Read requests are safe to retry when the reverse proxy briefly returns 502.
+  for (let retries = 0; isGet && res.status === 502 && retries < 2; retries++) {
+    await new Promise((resolve) => setTimeout(resolve, 250 * (2 ** retries)));
+    res = await fetch(url, opts);
+  }
   let data = null;
   try {
     data = await res.json();
@@ -272,9 +278,12 @@ function renderJobs(jobs) {
       ? `Playlist${job.playlist_count ? ` (${job.playlist_index || 0}/${job.playlist_count})` : ""}`
       : "";
 
-    const cancelBtn = isActive
-      ? `<button type="button" class="btn btn-ghost btn-sm" data-action="cancel" data-id="${esc(job.id)}">Cancel</button>`
-      : "";
+    const actionButtons = [];
+    if (isActive) {
+      actionButtons.push(`<button type="button" class="btn btn-ghost btn-sm" data-action="cancel" data-id="${esc(job.id)}">Cancel</button>`);
+    } else if (job.status === "error") {
+      actionButtons.push(`<button type="button" class="btn btn-ghost btn-sm" data-action="retry" data-id="${esc(job.id)}">Retry</button>`);
+    }
 
     let filesHtml = "";
     if (job.files && job.files.length) {
@@ -321,7 +330,7 @@ function renderJobs(jobs) {
               ${job.title ? `<div class="job-url">${esc(displayUrl(job.url))}</div>` : ""}
             </div>
           </div>
-          ${cancelBtn}
+          ${actionButtons.length ? `<div class="job-actions">${actionButtons.join("")}</div>` : ""}
         </div>
         ${progressHtml}
         <div class="job-meta">
@@ -537,6 +546,20 @@ function bindEvents() {
   });
 
   on("jobs-list", "click", async (ev) => {
+    const retryBtn = ev.target.closest('[data-action="retry"]');
+    if (retryBtn) {
+      retryBtn.disabled = true;
+      retryBtn.textContent = "Retrying…";
+      try {
+        await api(`/api/jobs/${encodeURIComponent(retryBtn.dataset.id)}/retry`, { method: "POST" });
+        await pollJobs();
+      } catch (_err) {
+        retryBtn.disabled = false;
+        retryBtn.textContent = "Retry";
+      }
+      return;
+    }
+
     const cancelBtn = ev.target.closest('[data-action="cancel"]');
     if (cancelBtn) {
       cancelBtn.disabled = true;
@@ -559,6 +582,13 @@ function bindEvents() {
   on("clear-jobs", "click", async () => {
     try {
       await api("/api/jobs/clear", { method: "POST" });
+      await pollJobs();
+    } catch (_err) {}
+  });
+
+  on("clear-errors", "click", async () => {
+    try {
+      await api("/api/jobs/clear-errors", { method: "POST" });
       await pollJobs();
     } catch (_err) {}
   });

@@ -415,9 +415,21 @@ def create_app(
             return jsonify({"error": "Job not found or already finished."}), 404
         return jsonify({"ok": True})
 
+    @app.post("/api/jobs/<job_id>/retry")
+    def retry_job(job_id: str):
+        job = manager.retry(job_id)
+        if job is None:
+            return jsonify({"error": "Job not found or not failed."}), 404
+        return jsonify({"job": job}), 202
+
     @app.post("/api/jobs/clear")
     def clear_jobs():
         removed = manager.clear_finished()
+        return jsonify({"removed": removed})
+
+    @app.post("/api/jobs/clear-errors")
+    def clear_error_jobs():
+        removed = manager.clear_errors()
         return jsonify({"removed": removed})
 
     @app.get("/api/library")
