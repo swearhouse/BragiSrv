@@ -20,6 +20,7 @@ try {
         "enrich.py",
         "title_parser.py",
         "options_store.py",
+        "auth_store.py",
         "requirements.txt",
         "Dockerfile",
         "docker-compose.yml",

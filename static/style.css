@@ -206,7 +206,7 @@ a {
 }
 
 /* Form */
-textarea, select, input[type="search"], input[type="text"], input[type="url"] {
+textarea, select, input[type="search"], input[type="text"], input[type="url"], input[type="password"] {
   width: 100%;
   background: #10131b;
   color: var(--text);
@@ -224,7 +224,7 @@ textarea {
   line-height: 1.45;
 }
 
-textarea:focus, select:focus, input[type="search"]:focus, input[type="text"]:focus, input[type="url"]:focus {
+textarea:focus, select:focus, input[type="search"]:focus, input[type="text"]:focus, input[type="url"]:focus, input[type="password"]:focus {
   outline: none;
   border-color: var(--accent);
   box-shadow: 0 0 0 3px rgba(242, 184, 75, 0.16);
@@ -2551,4 +2551,76 @@ body.player-open .toast {
   .options-grid {
     grid-template-columns: 1fr;
   }
+}
+
+
+/* Login page & Authentication option card */
+.login-wrap {
+  min-height: 90vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px 16px;
+}
+
+.login-card {
+  width: 100%;
+  max-width: 400px;
+  padding: 28px;
+}
+
+.auth-users-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.auth-user-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  background: #12151d;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 6px 8px 6px 12px;
+}
+
+.auth-user-name {
+  width: 115px;
+  flex-shrink: 0;
+  font-weight: 600;
+  font-size: 0.88rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.auth-user-row .auth-pw-input {
+  flex: 1;
+  min-width: 0;
+  padding: 6px 9px;
+  font-size: 0.84rem;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+.auth-add-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.auth-add-bar input {
+  flex: 1;
+  min-width: 130px;
+}
+
+.logout-link {
+  text-decoration: none;
+  cursor: pointer;
+  color: var(--text);
+}
+
+.logout-link:hover {
+  border-color: var(--accent);
+  color: var(--accent);
 }

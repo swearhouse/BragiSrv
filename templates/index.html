@@ -30,6 +30,7 @@
       <span id="pill-dir" class="pill" title="Music directory">Checking folder&hellip;</span>
       <span id="pill-ffmpeg" class="pill">Checking ffmpeg&hellip;</span>
       <span id="pill-ytdlp" class="pill">yt-dlp</span>
+      {% if current_user and auth_enabled %}<a href="/logout" class="pill logout-link" title="Sign out {{ current_user }}">Log out</a>{% endif %}
     </div>
   </header>
 

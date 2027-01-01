@@ -29,6 +29,7 @@
     <div class="status-pills">
       <span id="songs-dir-pill" class="pill" title="Music share directory">Loading…</span>
       <span id="songs-count-pill" class="pill ok">0 songs</span>
+      {% if current_user and auth_enabled %}<a href="/logout" class="pill logout-link" title="Sign out {{ current_user }}">Log out</a>{% endif %}
     </div>
   </header>
 

@@ -5,12 +5,13 @@ from __future__ import annotations
 import copy
 import os
 import threading
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
 import yt_dlp
-from flask import Flask, Response, jsonify, render_template, request, send_from_directory
+from flask import Flask, Response, jsonify, redirect, render_template, request, send_from_directory, session, url_for
 from werkzeug.exceptions import RequestEntityTooLarge
 
 from downloader import (
@@ -21,7 +22,8 @@ from downloader import (
 )
 from enrich import EnrichConflictError, MetadataEnricher
 from library import LibraryNotFoundError, LibraryStore, ScanInProgressError
-from metadata import SCHEMA_VERSION
+from auth_store import AuthStore, load_or_create_flask_secret
+from metadata import META_DIR_NAME, SCHEMA_VERSION
 from options_store import OptionsStore
 
 MAX_REQUEST_BYTES = 4 * 1024 * 1024  # 4 MiB: allows bulk tracklist updates & custom metadata.
@@ -78,6 +80,12 @@ def create_app(
     options_store = OptionsStore(settings.music_dir)
     app.extensions["options_store"] = options_store
 
+    auth_path = Path(os.environ["AUTH_JSON_FILE"]) if os.environ.get("AUTH_JSON_FILE") else (settings.music_dir / META_DIR_NAME / "auth.json")
+    auth_store = AuthStore(auth_path)
+    app.extensions["auth_store"] = auth_store
+    app.config["SECRET_KEY"] = os.environ.get("SECRET_KEY") or load_or_create_flask_secret(settings.music_dir)
+    app.permanent_session_lifetime = timedelta(days=30)
+
     schemas_dir = Path(__file__).resolve().parent / "schemas"
 
     @app.context_processor
@@ -93,7 +101,11 @@ def create_app(
             ))
         except OSError:
             version = 1
-        return {"asset_version": version}
+        return {
+            "asset_version": version,
+            "current_user": session.get("user"),
+            "auth_enabled": auth_store.is_enabled(),
+        }
 
     if background_scan:
         def _initial_scan() -> None:
@@ -210,6 +222,107 @@ def create_app(
         except ValueError as exc:
             return jsonify({"error": str(exc)}), 400
         return jsonify(updated)
+
+    # ---------------------------------------------------------- Login / auth
+
+    def _safe_next_target(target: str | None) -> str:
+        if not target or not isinstance(target, str):
+            return "/"
+        if not target.startswith("/") or target.startswith("//") or target.startswith("/\\"):
+            return "/"
+        if target.split("?", 1)[0] in ("/login", "/logout"):
+            return "/"
+        return target
+
+    def _unauthorized_response():
+        p = request.path
+        accept = (request.headers.get("Accept") or "").lower()
+        if p.startswith(("/api/", "/media/", "/schemas/")) or ("application/json" in accept and "text/html" not in accept):
+            resp = jsonify({"error": "Authentication required."})
+            resp.status_code = 401
+            resp.headers["WWW-Authenticate"] = 'Basic realm="BragiSrv"'
+            return resp
+        nxt = request.full_path
+        if nxt.endswith("?"):
+            nxt = nxt[:-1]
+        return redirect(url_for("login_page", next=_safe_next_target(nxt)))
+
+    @app.before_request
+    def _require_login_when_enabled():
+        if request.method == "OPTIONS":
+            return None  # CORS preflights never carry auth headers/cookies
+        p = request.path
+        if p.startswith("/static/") or p in ("/login", "/logout", "/healthz"):
+            return None
+        if not auth_store.is_enabled():
+            return None
+
+        u = session.get("user")
+        if u and u in auth_store.valid_usernames():
+            return None
+
+        ba = request.authorization
+        if ba and ba.username and auth_store.verify(ba.username, ba.password):
+            return None
+
+        return _unauthorized_response()
+
+    @app.route("/login", methods=["GET", "POST"])
+    def login_page():
+        if not auth_store.is_enabled():
+            return redirect("/")
+        nxt = _safe_next_target(request.values.get("next"))
+        if request.method == "GET" and session.get("user") in auth_store.valid_usernames():
+            return redirect(nxt)
+
+        if request.method == "POST":
+            data = request.get_json(silent=True) if request.is_json else None
+            if isinstance(data, dict):
+                uname = data.get("username") or ""
+                pw = data.get("password") or ""
+            else:
+                uname = request.form.get("username", "")
+                pw = request.form.get("password", "")
+            if auth_store.verify(str(uname), str(pw)):
+                session.clear()
+                session["user"] = str(uname)
+                session.permanent = True
+                if request.is_json:
+                    return jsonify({"ok": True, "next": nxt})
+                return redirect(nxt)
+            if request.is_json:
+                return jsonify({"error": "Invalid username or password."}), 401
+            return render_template(
+                "login.html",
+                error="Invalid username or password.",
+                next_url=nxt,
+                username=str(uname)[:80],
+            ), 401
+
+        return render_template("login.html", error=None, next_url=nxt, username="")
+
+    @app.route("/logout", methods=["GET", "POST"])
+    def logout():
+        session.clear()
+        return redirect(url_for("login_page"))
+
+    @app.get("/api/v1/auth")
+    def api_v1_get_auth():
+        return jsonify(auth_store.get_config())
+
+    @app.route("/api/v1/auth", methods=["PUT", "PATCH"])
+    def api_v1_update_auth():
+        payload = request.get_json(silent=True)
+        if not isinstance(payload, dict):
+            return jsonify({"error": "Expected a JSON object."}), 400
+        try:
+            cfg = auth_store.update(payload)
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        cur_u = session.get("user")
+        if cur_u and cur_u not in {u["username"] for u in cfg["users"]}:
+            session.clear()
+        return jsonify(cfg)
 
     @app.get("/healthz")
     def healthz():

@@ -392,6 +392,8 @@ All playlist create/update/membership endpoints return the **canonical Playlist 
 
 Errors return JSON `{"error": "human readable message"}` with HTTP status `400` (invalid value/unknown `song_id` in body), `404` (unknown song/playlist ID in path), or `409` (scan already running).
 
+**Optional login:** when enabled via `/options` or `.bragisrv/auth.json` (`{"enabled": true, "users": [{"username": ..., "password": ...}]}`, cleartext), `/api/...`, `/media/...`, and `/schemas/...` return `401` JSON unless the request carries a valid session cookie (`POST /login`) or HTTP Basic auth (`Authorization: Basic …`). CORS preflight `OPTIONS` and `/healthz` stay unauthenticated. User-management endpoints: `GET`/`PUT`/`PATCH /api/v1/auth` (also require auth once login is enabled; allow bootstrap when disabled).
+
 **CORS for browser-based client apps:** by default no `Access-Control-Allow-Origin` headers are sent (same-origin and native apps are unaffected). Configure allowed origins on **`/options`** (or via `PUT /api/v1/options` / `CORS_ALLOWED_ORIGINS` env var). Changes apply live without restarting: matching origins receive `Access-Control-Allow-Origin` (plus `Vary: Origin`) on API/media/schema responses including error responses, CORS preflight `OPTIONS` responses (mirroring `Access-Control-Request-Headers` and allowing `GET, POST, PATCH, PUT, DELETE, OPTIONS`), and `Access-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges, Content-Type` so audio seeking works cross-origin.
 
 ### Metadata enrichment (`extra.enrichment`) and enrichment endpoints

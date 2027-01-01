@@ -150,6 +150,8 @@ By default BragiSrv runs on `http://0.0.0.0:8080` using the **waitress** WSGI se
 | `YTDLP_JS_RUNTIMES` | auto-detected (`deno`, `node`, `bun`) | Comma-separated JS runtimes for YouTube challenges, or `none` to disable. |
 | `YTDLP_REMOTE_COMPONENTS` | `ejs:github` | Comma-separated yt-dlp remote components (lets Node fetch its EJS solver script; set `""` to disable). |
 | `CORS_ALLOWED_ORIGINS` | unset (CORS off) | Initial comma-separated CORS origins on first start (overridden once saved via `/options` or `PUT /api/v1/options`). |
+| `AUTH_JSON_FILE` | `<MUSIC_DIR>/.bragisrv/auth.json` | Path to the cleartext JSON users file for login. |
+| `SECRET_KEY` | auto-generated & saved on share | Flask session signing key (auto-persisted at `.bragisrv/flask_secret.key` so logins survive restarts). |
 
 > **JavaScript runtime for YouTube (yt-dlp 2026+):** modern YouTube player extraction requires a JS runtime (**Deno >= 2.3** or **Node >= 22**) to solve YouTube's signature/`n` challenges and avoid missing formats. BragiSrv auto-detects `deno` / `node` on `PATH`. The Docker image bundles Deno automatically. On Windows/PC, Node 22+ or Deno on PATH is used automatically; Node's EJS solver script is fetched once from GitHub and cached (disable via `YTDLP_REMOTE_COMPONENTS=""` if you prefer offline-only).
 
@@ -294,6 +296,27 @@ Open any song's **metadata pop-up** (click its title on Library `/`, Playlists `
 - **Same filename:** saved in place with the same filename when the extension matches; if you choose a different format (e.g. `.mp3` → `.m4a`), it saves alongside as `<name>.m4a`, moves the sidecar and removes the old audio file, updating `audio.path` while keeping `song.id`.
 - Shows live progress, **Cancel** support, old → new bitrate on completion, and an inline player to listen immediately. Closing the pop-up keeps the download running in the background (also visible in the Library Download queue on `/`).
 - API: `POST /api/v1/songs/<song_id>/replace-audio` with `{"url": ..., "format": "mp3", "quality": "320"}` (`202` + job object) and `GET /api/jobs/<job_id>` for status polling.
+
+## Simple username / password login
+
+Optional simple login backed by a **cleartext JSON file** on the music share. Off by default until you add users and enable it.
+
+- **Set up via UI:** open **Options → Authentication (username & password)**, add one or more users, click **Save users & login settings**, then follow **Open login page**. A **Log out** link appears in the top bar once signed in.
+- **Set up by editing the JSON file directly:** edit **`.bragisrv/auth.json`** on the music share (or set `AUTH_JSON_FILE` to point elsewhere):
+  ```json
+  {
+    "enabled": true,
+    "users": [
+      { "username": "admin", "password": "yourpassword" },
+      { "username": "second", "password": "otherpass" }
+    ]
+  }
+  ```
+  Shorthand forms are also accepted on load (`{"users": {"admin": "yourpassword"}}` or a single `{"username": "admin", "password": "..."}`), and `enabled` defaults to `true` when `users` is non-empty. **Changes to `auth.json` are hot-reloaded automatically (no restart needed)** as long as file mtime/size changes.
+- **What is protected when enabled:** all pages (`/`, `/playlists`, `/songs`, `/options` — unauthenticated browsers are redirected to `/login?next=…`) and API/media/schema endpoints (return `401` JSON). Always open without login: `/login`, `/logout`, `/healthz` (keeps Docker healthchecks working), `/static/…`, and CORS preflight `OPTIONS` requests.
+- **External apps / scripts:** send **HTTP Basic auth** (`Authorization: Basic <base64(user:pass)>`) or log in via session cookie (`POST /login`). Works together with CORS origins on `/options` (just include the allowed web origin in CORS settings too).
+- **Anti-lockout & recovery:** login refuses to turn on with zero users, and removing a user immediately invalidates their session. If you forget your password or get locked out, edit `auth.json` on the share and set `"enabled": false` (or fix the password) — applies immediately.
+- **Cleartext warning:** passwords are stored and returned unencrypted in `auth.json` (and served over plain HTTP unless behind a TLS proxy) by design. Keep `MUSIC_DIR/.bragisrv` private and use on a trusted LAN.
 
 ## Options page (`/options`)
 
