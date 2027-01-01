@@ -1385,58 +1385,71 @@ class MetadataEnricher:
 
     # -------------------------------------------------------- manual matching
 
-    def _dz_genres_for_search_items(
+    def _dz_metadata_for_search_items(
         self,
         items: list[dict[str, Any]],
         cancel_event: threading.Event | None,
-    ) -> list[list[str]]:
-        """Fetch Deezer album genres for manual-search rows concurrently (best-effort).
+    ) -> list[dict[str, Any]]:
+        """Fetch Deezer album genres and years for manual-search rows (best-effort).
 
         Uses direct HTTP calls in a small thread pool so album lookups for ~10 rows
         don't serialize on dz_limiter (which holds its lock while sleeping).
         """
-        inline_by_idx: dict[int, list[str]] = {}
+        inline_by_idx: dict[int, dict[str, Any]] = {}
         album_by_idx: dict[int, str] = {}
         unique_aids: list[str] = []
         seen_aids: set[str] = set()
 
         for idx, it in enumerate(items):
             if not isinstance(it, dict):
-                inline_by_idx[idx] = []
+                inline_by_idx[idx] = {"genres": [], "year": None}
                 continue
-            inline = _dz_genre_names(it) or _dz_genre_names(it.get("album"))
-            if inline:
+            album = it.get("album") if isinstance(it.get("album"), dict) else {}
+            inline = {
+                "genres": _dz_genre_names(it) or _dz_genre_names(album),
+                "year": year_from_date(
+                    normalize_upload_date(it.get("release_date") or album.get("release_date"))
+                ),
+            }
+            if inline["genres"] and inline["year"] is not None:
                 inline_by_idx[idx] = inline
                 continue
-            aid = str((it.get("album") or {}).get("id") or "") if isinstance(it.get("album"), dict) else ""
+            aid = str(album.get("id") or "")
             album_by_idx[idx] = aid
             if aid and aid not in seen_aids:
                 seen_aids.add(aid)
                 unique_aids.append(aid)
+            elif not aid:
+                inline_by_idx[idx] = inline
 
         # Cap total album requests to keep search snappy.
         unique_aids = unique_aids[:12]
         allowed_aids = set(unique_aids)
-        by_aid: dict[str, list[str]] = {aid: [] for aid in unique_aids}
+        by_aid: dict[str, dict[str, Any]] = {
+            aid: {"genres": [], "year": None} for aid in unique_aids
+        }
         headers = self._dz_headers()
 
-        def fetch_one(aid: str) -> list[str]:
+        def fetch_one(aid: str) -> dict[str, Any]:
             if cancel_event is not None and cancel_event.is_set():
-                return []
+                return {"genres": [], "year": None}
             url = f"{DEEZER_BASE}/album/{urllib.parse.quote(aid, safe='')}"
             try:
                 status, body, _ = self.http_get(url, headers, 6.0)
             except Exception:
-                return []
+                return {"genres": [], "year": None}
             if status != 200 or not body:
-                return []
+                return {"genres": [], "year": None}
             try:
                 data = json.loads(body.decode("utf-8"))
             except (ValueError, UnicodeDecodeError):
-                return []
+                return {"genres": [], "year": None}
             if not isinstance(data, dict) or data.get("error"):
-                return []
-            return _dz_genre_names(data)
+                return {"genres": [], "year": None}
+            return {
+                "genres": _dz_genre_names(data),
+                "year": year_from_date(normalize_upload_date(data.get("release_date"))),
+            }
 
         if unique_aids:
             with ThreadPoolExecutor(max_workers=min(5, len(unique_aids))) as pool:
@@ -1445,15 +1458,19 @@ class MetadataEnricher:
                     try:
                         by_aid[aid] = fut.result()
                     except Exception:
-                        by_aid[aid] = []
+                        by_aid[aid] = {"genres": [], "year": None}
 
-        out: list[list[str]] = []
+        out: list[dict[str, Any]] = []
         for idx in range(len(items)):
-            if idx in inline_by_idx:
-                out.append(inline_by_idx[idx])
-                continue
+            inline = inline_by_idx.get(idx, {"genres": [], "year": None})
             aid = album_by_idx.get(idx, "")
-            out.append(by_aid.get(aid, []) if aid in allowed_aids else [])
+            album_meta = by_aid.get(aid, {}) if aid in allowed_aids else {}
+            out.append(
+                {
+                    "genres": album_meta.get("genres") or inline["genres"],
+                    "year": album_meta.get("year") or inline["year"],
+                }
+            )
         return out
 
     def manual_search(
@@ -1533,7 +1550,9 @@ class MetadataEnricher:
                             "title": it.get("title") or it.get("title_short"),
                             "artist": dz_artist,
                             "album": album_obj.get("title"),
-                            "year": None,
+                            "year": year_from_date(
+                                normalize_upload_date(it.get("release_date") or album_obj.get("release_date"))
+                            ),
                             "duration": it.get("duration"),
                             "isrc": it.get("isrc"),
                             "thumbnail": thumb if isinstance(thumb, str) and thumb else None,
@@ -1545,9 +1564,12 @@ class MetadataEnricher:
                     dz_raw_pairs.append((candidates[-1], it))
 
                 if dz_raw_pairs:
-                    genre_lists = self._dz_genres_for_search_items([it for _, it in dz_raw_pairs], cancel_event)
-                    for (cand, _it), gl in zip(dz_raw_pairs, genre_lists):
-                        cand["genres"] = gl
+                    album_metadata = self._dz_metadata_for_search_items(
+                        [it for _, it in dz_raw_pairs], cancel_event
+                    )
+                    for (cand, _it), album_meta in zip(dz_raw_pairs, album_metadata):
+                        cand["genres"] = album_meta["genres"]
+                        cand["year"] = album_meta["year"]
             except _EnrichCancelled:
                 raise
             except Exception as exc:

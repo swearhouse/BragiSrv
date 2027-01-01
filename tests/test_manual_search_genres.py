@@ -48,6 +48,7 @@ class SearchGenresHttp:
                     return 200, json.dumps({
                         "id": 801,
                         "genres": {"data": [{"id": 152, "name": "Rock"}, {"id": 464, "name": "Metal"}, {"id": 464, "name": "Metal"}]},
+                        "release_date": "2013-04-04",
                     }).encode("utf-8"), {"Content-Type": "application/json"}
                 # Simulate failure / non-JSON for album 802 -> genres should be [] without erroring search
                 return 200, b"\xff\xd8\xff\xe0not-json", {"Content-Type": "image/jpeg"}
@@ -60,6 +61,7 @@ class SearchGenresHttp:
                         "title": "+ sargasso +",
                         "score": 98,
                         "length": 216000,
+                        "first-release-date": "2012-01-02",
                         "artist-credit": [{"name": "Vildhjarta", "artist": {"id": "a1", "name": "Vildhjarta"}}],
                         "genres": [{"name": "metal", "count": 2}, {"name": "djent", "count": 6}],
                     },
@@ -119,8 +121,11 @@ def test_manual_search_returns_genres_for_both_sources(tmp_path, base_mp3_bytes)
     mb = {str(c["candidate_id"]): c for c in cands if c["source"] == "musicbrainz"}
 
     assert dz["5001"]["genres"] == ["Rock", "Metal"]  # deduplicated, ordered by Deezer
+    assert dz["5001"]["year"] == 2013
     assert dz["5002"]["genres"] == []  # non-JSON response handled safely
+    assert dz["5002"]["year"] is None
     assert mb["mb-g1"]["genres"] == ["djent", "metal"]  # sorted by vote count desc
+    assert mb["mb-g1"]["year"] == 2012
     assert mb["mb-g2"]["genres"] == ["progressive metal", "djent"]  # tags fallback, 'seen live' filtered
     assert mb["mb-g3"]["genres"] == []
 
@@ -145,7 +150,12 @@ def test_manual_search_dz_only_with_inline_album_genres_makes_no_extra_album_cal
                     "title": "Song",
                     "duration": 200,
                     "artist": {"id": 1, "name": "Band"},
-                    "album": {"id": 99, "title": "LP", "genres": {"data": [{"id": 1, "name": "Electronic"}]}},
+                    "album": {
+                        "id": 99,
+                        "title": "LP",
+                        "release_date": "2024-02-02",
+                        "genres": {"data": [{"id": 1, "name": "Electronic"}]},
+                    },
                 }]
             }).encode("utf-8"), {}
         raise AssertionError(f"Unexpected extra HTTP call: {url}")
@@ -154,4 +164,5 @@ def test_manual_search_dz_only_with_inline_album_genres_makes_no_extra_album_cal
     res = enr.manual_search(query="song band", sources=["deezer"], limit=5)
     assert len(res["candidates"]) == 1
     assert res["candidates"][0]["genres"] == ["Electronic"]
+    assert res["candidates"][0]["year"] == 2024
     assert len(calls) == 1  # only /search; inline album genres used directly

@@ -7,7 +7,7 @@ services:
       - "${PORT:-8080}:8080"
     environment:
       MUSIC_DIR: /music
-      # MAX_CONCURRENT_DOWNLOADS: "2"
+      # MAX_CONCURRENT_DOWNLOADS: "1"
       # AUDIO_QUALITY: "320"
       # YTDLP_COOKIES_FILE: /config/cookies.txt
     volumes:

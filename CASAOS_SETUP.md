@@ -132,7 +132,7 @@ CasaOS is Debian-based. The simplest, most reliable way for Docker bind-mounts i
            - MUSIC_DIR=/music
            - PORT=8080
            - HOST=0.0.0.0
-           - MAX_CONCURRENT_DOWNLOADS=2
+           - MAX_CONCURRENT_DOWNLOADS=1
          volumes:
            - /mnt/music:/music
          # If NFS uses root_squash (container root cannot write), uncomment and set UID:GID:

@@ -138,7 +138,7 @@ By default BragiSrv runs on `http://0.0.0.0:8080` using the **waitress** WSGI se
 | `MUSIC_DIR` | `./music` (`/music` in Docker) | Folder where MP3s are saved (your mounted NFS share). |
 | `HOST` | `0.0.0.0` | Listen address. |
 | `PORT` | `8080` | Listen port. |
-| `MAX_CONCURRENT_DOWNLOADS` | `2` | Number of parallel downloads (1–8). |
+| `MAX_CONCURRENT_DOWNLOADS` | `1` | Number of parallel downloads (1–8). Increase if the server has sufficient memory. |
 | `AUDIO_FORMAT` | `mp3` | Default format: `mp3`, `m4a`, or `best` (no re-encode). |
 | `AUDIO_QUALITY` | `320` | Default bitrate for mp3/m4a: `128`, `192`, `256`, `320`. |
 | `YTDLP_COOKIES_FILE` | unset | Path to a `cookies.txt` file for YouTube authentication. |

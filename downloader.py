@@ -133,7 +133,7 @@ def format_supports_quality(audio_format: str) -> bool:
 @dataclass
 class Settings:
     music_dir: Path
-    max_workers: int = 2
+    max_workers: int = 1
     default_format: str = "mp3"
     default_quality: str = "320"
     cookiefile: str | None = None
@@ -157,9 +157,9 @@ class Settings:
             default_quality = "320"
 
         try:
-            max_workers = int(os.environ.get("MAX_CONCURRENT_DOWNLOADS", "2"))
+            max_workers = int(os.environ.get("MAX_CONCURRENT_DOWNLOADS", "1"))
         except ValueError:
-            max_workers = 2
+            max_workers = 1
         max_workers = max(1, min(max_workers, 8))
 
         return cls(

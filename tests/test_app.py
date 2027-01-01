@@ -187,6 +187,13 @@ def settings(tmp_path) -> Settings:
     return Settings(music_dir=tmp_path / "music", max_workers=2)
 
 
+def test_default_max_concurrent_downloads_is_one(monkeypatch, tmp_path):
+    monkeypatch.setenv("MUSIC_DIR", str(tmp_path))
+    monkeypatch.delenv("MAX_CONCURRENT_DOWNLOADS", raising=False)
+
+    assert Settings.from_env().max_workers == 1
+
+
 @pytest.fixture
 def manager(settings) -> DownloadManager:
     return DownloadManager(settings, ydl_factory=FakeYoutubeDL)
